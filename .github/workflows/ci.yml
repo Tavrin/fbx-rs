@@ -28,7 +28,8 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - run: cargo build --locked -p fbx-rs --target wasm32-unknown-unknown
   browser:
-    runs-on: ubuntu-latest
+    # Playwright 1.58.2 provides its Chromium dependencies on Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: examples/browser
@@ -52,5 +53,5 @@ jobs:
         run: cargo install wasm-bindgen-cli --version 0.2.114 --locked
       - run: bash build.sh
       - run: npm install --ignore-scripts --no-save --no-package-lock playwright@1.58.2
-      - run: npx playwright install --with-deps chromium
+      - run: npx playwright install --with-deps --only-shell chromium
       - run: node check.mjs
