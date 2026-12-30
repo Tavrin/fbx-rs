@@ -1,5 +1,11 @@
 # fbx-rs
 
+[![Try it in your browser](https://raw.githubusercontent.com/Tavrin/fbx-rs/main/examples/browser/try.svg)](https://tavrin.github.io/fbx-rs/)
+[Download the offline inspector](https://tavrin.github.io/fbx-rs/FBX-Inspector.zip) · [Build from source](https://github.com/Tavrin/fbx-rs/tree/main/examples/browser)
+
+Open an FBX locally, rotate a mesh and inspect scene counts, import time and
+WebAssembly memory. Your files stay in the browser.
+
 A pure-Rust loader for FBX files. It reads binary and ASCII FBX 5.8/6.x and 7.1–7.7 files
 into an owned scene: nodes, meshes, materials, textures, cameras and
 lights, skins, blend shapes and animation. Qualification covers all 340 corpus

@@ -26,3 +26,61 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
       - run: cargo build --locked -p fbx-rs --target wasm32-unknown-unknown
+  browser:
+    # Playwright 1.58.2 provides its Chromium dependencies on Ubuntu 24.04.
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: examples/browser
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --target wasm32-unknown-unknown -p fbx-browser -- -D warnings
+      - uses: actions/cache@v4
+        id: bindgen
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-cli-0.2.114-${{ runner.os }}-${{ runner.arch }}
+      - if: steps.bindgen.outputs.cache-hit != 'true'
+        run: cargo install wasm-bindgen-cli --version 0.2.114 --locked
+      - name: Build the static site
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=fbx-rs --remap-path-prefix=$HOME/.cargo=deps --remap-path-prefix=$(rustc --print sysroot)=rust"
+          bash build.sh
+      - run: npm install --ignore-scripts --no-save --no-package-lock playwright@1.58.2
+      - run: npx playwright install --with-deps --only-shell chromium
+      - run: node check.mjs
+      - run: python3 package.py
+      - uses: actions/upload-artifact@v7
+        with:
+          path: examples/browser/site/FBX-Inspector.zip
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-pages-artifact@v4
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        with:
+          path: examples/browser/site
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [checks, browser]
+    permissions:
+      pages: write
+      id-token: write
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - name: Publish FBX Inspector
+        id: publish
+        uses: actions/deploy-pages@v4

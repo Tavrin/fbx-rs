@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 258 42" width="258" height="42" role="img" aria-label="Try it in your browser">
+  <rect width="258" height="42" rx="8" fill="#b84316"/>
+  <path d="M17 13v16l13-8z" fill="#fff"/>
+  <text x="42" y="27" fill="white" font-size="16" font-family="DejaVu Sans, sans-serif" font-weight="bold">Try it in your browser</text>
+</svg>
