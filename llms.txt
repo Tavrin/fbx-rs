@@ -1,0 +1,27 @@
+# fbx-rs
+
+> Load binary or ASCII FBX scenes in Rust. The package is `fbx-rs` and Rust imports use `fbx_rs`. Start with `LoadOptions::default()` for right-handed Y-up coordinates in metres.
+
+## APIs available since 0.1.4 or earlier
+
+- [Read a scene](README.md#load-a-scene) with `load` or `load_with_limits`. Inspect `Scene::warnings` and `Scene::unsupported` on success. See [errors and limits](src/api.rs).
+- [Check file compatibility](README.md#file-compatibility) with `syntax::supported_version`. [probe_syntax.rs](examples/probe_syntax.rs) calls `syntax::parse` on a file.
+- [Import triangles](src/api.rs) with `Node::mesh` and `Mesh::triangles`. Use each polygon-corner index with `VertexAttribute::get` for positions, UVs and normals.
+- [Read materials](README.md#materials-and-metadata) with `Material::source_property` and `Material::textures`. Use `Scene::evaluate_property` with a numeric source ID or `Scene::evaluate_binding` for [legacy takes](docs/LEGACY.md).
+- [Sample animation](README.md#reading-skins-and-animation) with `scene.evaluate(None, seconds)`. [bake_dump.rs](examples/bake_dump.rs) calls `Scene::bake_animation` for each stack.
+- [Measure loading](examples/bench_load.rs) or [parsing](examples/bench_syntax.rs) with a path and repeat count. Check [comparison coverage](docs/VERIFICATION.md) before citing results.
+
+## 0.1.5 candidate
+
+- [Version fallback](README.md#version-fallback) uses `load_detailed` and `Error::UnsupportedVersion`. See [error and limit cases](tests/version_diagnostics.rs).
+- [Metadata tests](tests/authored_metadata.rs) cover UTF-8, legacy paths, qualified names and single-part binary blobs. Read `value_blob` for the original bytes when `value_str` is empty.
+- [Legacy normal tests](tests/legacy_normals.rs) distinguish empty layers, generated normals and conversion warnings. See [the changelog](CHANGELOG.md) for other exporter fixes.
+- [FBX 5.8 inline materials](docs/LEGACY.md#inline-materials-in-fbx-58) use model-local slots. Look up each face through `Mesh::face_material`, `Mesh::materials` and `Scene::materials`.
+
+## Development branch (0.1.6-dev)
+
+- [Open local FBX files in a browser](examples/browser/README.md). Copy the [worker client](examples/browser/web/load.js) with its generated site. The [Rust adapter](examples/browser/src/lib.rs) uses `load_with_limits` and `Scene::evaluate`. Run [Chromium checks and benchmarks](examples/browser/check.mjs) with Node and Playwright.
+
+- [Inspect conversions](src/report.rs) with `Scene::import_report`.
+- [Cache a load](src/cache.rs) with `cache::CacheKey::new`, `Scene::write_cache` and `cache::read`. Rebuild from FBX on a version miss.
+- [Build per-material LODs](examples/meshopt_lod.rs) with `Mesh::to_meshopt` and the optional `meshoptimizer` feature.

@@ -179,6 +179,27 @@ pub(crate) fn reserve<T>(
 pub fn index<'a>(doc: &'a Document<'a>, limits: &Limits) -> Result<SceneIndex<'a>, Error> {
     index_with(doc, limits, None)
 }
+fn is_child(doc: &Document<'_>, i: usize, name: &[u8]) -> bool {
+    if doc.version < 6000 && name == b"Objects" {
+        return doc.nodes[i].parent.is_none() && doc.nodes[i].name == b"Model";
+    }
+    doc.nodes[i]
+        .parent
+        .and_then(|p| doc.nodes.get(p))
+        .is_some_and(|p| p.parent.is_none() && p.name == name)
+}
+
+// Object order is shared with the mesh reader. The scene index has already
+// validated the property ranges before either caller consumes this iterator.
+pub(crate) fn object_nodes<'a>(doc: &'a Document<'_>) -> impl Iterator<Item = usize> + Clone + 'a {
+    (0..doc.nodes.len()).filter(move |&i| {
+        is_child(doc, i, b"Objects")
+            && (doc.version >= 7000
+                || (doc.nodes[i].name != b"GlobalSettings"
+                    && (doc.version < 6000 || doc.nodes[i].properties.len() >= 2)))
+    })
+}
+
 pub(crate) fn index_with<'a>(
     doc: &'a Document<'a>,
     limits: &Limits,
@@ -191,21 +212,14 @@ pub(crate) fn index_with<'a>(
             return Err(Error::InvalidDom);
         }
     }
-    let is_child = |i: usize, name: &[u8]| {
-        if doc.version < 6000 && name == b"Objects" {
-            return doc.nodes[i].parent.is_none() && doc.nodes[i].name == b"Model";
-        }
-        doc.nodes[i]
-            .parent
-            .and_then(|p| doc.nodes.get(p))
-            .is_some_and(|p| p.parent.is_none() && p.name == name)
-    };
     let object_count = (0..doc.nodes.len())
-        .filter(|&i| is_child(i, b"Objects"))
+        .filter(|&i| is_child(doc, i, b"Objects"))
         .count();
     let legacy = doc.version < 7000;
     let connection_count = (0..doc.nodes.len())
-        .filter(|&i| is_child(i, b"Connections") && matches!(doc.nodes[i].name, b"C" | b"Connect"))
+        .filter(|&i| {
+            is_child(doc, i, b"Connections") && matches!(doc.nodes[i].name, b"C" | b"Connect")
+        })
         .count()
         .checked_add(deferred.map_or(0, |d| d.connections.len()))
         .ok_or(Error::LimitExceeded("connections"))?;
@@ -230,7 +244,7 @@ pub(crate) fn index_with<'a>(
         doc.nodes[i].name == b"Shape"
             && doc.nodes[i]
                 .parent
-                .is_some_and(|p| doc.nodes[p].name == b"Geometry" && is_child(p, b"Objects"))
+                .is_some_and(|p| doc.nodes[p].name == b"Geometry" && is_child(doc, p, b"Objects"))
     };
     let legacy_shapes = (0..doc.nodes.len()).filter(|&i| is_legacy_shape(i)).count();
     reserve(
@@ -247,16 +261,8 @@ pub(crate) fn index_with<'a>(
         &mut used,
         limits.max_allocation,
     )?;
-    for i in 0..doc.nodes.len() {
-        if !is_child(i, b"Objects") {
-            continue;
-        }
+    for i in object_nodes(doc) {
         let p = props(doc, i)?;
-        if legacy
-            && (doc.nodes[i].name == b"GlobalSettings" || (p.len() < 2 && doc.version >= 6000))
-        {
-            continue;
-        }
         let object_id = if legacy {
             i64::try_from(i).ok().and_then(|v| v.checked_add(1))
         } else {
@@ -306,11 +312,11 @@ pub(crate) fn index_with<'a>(
         }
     }
     if legacy_shapes > 0 {
-        for i in 0..doc.nodes.len() {
+        for (i, node) in doc.nodes.iter().enumerate() {
             if !is_legacy_shape(i) {
                 continue;
             }
-            let geometry = doc.nodes[i].parent.unwrap_or(usize::MAX);
+            let geometry = node.parent.unwrap_or(usize::MAX);
             // Objects were pushed in DOM order, so `node` is sorted.
             if let Ok(object) = objects.binary_search_by_key(&geometry, |o| o.node) {
                 unsupported.push(Unsupported {
@@ -355,7 +361,9 @@ pub(crate) fn index_with<'a>(
     };
     colors.resize(objects.len(), 0);
     let mut ordinary = (0..doc.nodes.len())
-        .filter(|&i| is_child(i, b"Connections") && matches!(doc.nodes[i].name, b"C" | b"Connect"))
+        .filter(|&i| {
+            is_child(doc, i, b"Connections") && matches!(doc.nodes[i].name, b"C" | b"Connect")
+        })
         .peekable();
     let compact = deferred.map_or(&[][..], |d| d.connections.as_slice());
     let mut compact = compact.iter().peekable();
@@ -407,7 +415,21 @@ pub(crate) fn index_with<'a>(
                 p.get(1).and_then(id).ok_or_else(invalid)?
             };
             let dest_id = if legacy {
-                legacy_id(p.get(2))?
+                match legacy_id(p.get(2)) {
+                    // MotionBuilder 6.x can link a timeline track to an
+                    // implicit editor root. Count the record against the
+                    // input limit, but do not attach it to the scene root.
+                    Err(Error::InvalidDom)
+                        if tag == b"OO"
+                            && p.len() == 3
+                            && p.get(2).and_then(bytes) == Some(b"Timeline::Edit root")
+                            && doc.nodes[objects[resolve(source_id)?].node].name
+                                == b"TimelineXTrack" =>
+                    {
+                        continue;
+                    }
+                    result => result?,
+                }
             } else {
                 p.get(2).and_then(id).ok_or_else(invalid)?
             };

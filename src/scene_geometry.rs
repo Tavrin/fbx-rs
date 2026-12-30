@@ -512,7 +512,8 @@ impl Mesh {
 
     /// `ufbxi_generate_normals` (topology, smoothing-aware normal mapping and
     /// area-weighted face normals; `assume_smooth = false`).
-    fn generate_normals(&mut self, vertex_indices: &[u32], a: &Budget) -> Result<(), Error> {
+    fn generate_normals(&mut self, a: &Budget) -> Result<(), Error> {
+        let vertex_indices = &self.position.indices;
         self.generated_normals = true;
         let n = self.num_indices;
         // ufbx_topo_edge: index, next, prev, twin, face, edge, flags(non-manifold)
@@ -551,15 +552,12 @@ impl Mesh {
                 )?;
             }
         }
-        a.stable_sort(&mut topo, |left, right| {
-            let key = |t: &Topo| {
-                (
-                    crate::numeric::signed_word(t.prev),
-                    crate::numeric::signed_word(t.next),
-                )
-            };
-            key(left).cmp(&key(right))
-        })?;
+        // Only equal undirected endpoints need to be adjacent. Exactly two
+        // occurrences are mutual twins, any other multiplicity has no twins.
+        // Every member of a group receives the same authored edge, so the
+        // relative order of ties never affects the result. process_indices
+        // has already checked the endpoints against the vertex count.
+        topo.sort_unstable_by_key(|t| (u64::from(t.prev) << 32) | u64::from(t.next));
         if let Some(edges) = &self.edges {
             for (ei, e) in edges.iter().enumerate() {
                 let mut va = vertex_indices[e[0] as usize];
@@ -593,10 +591,15 @@ impl Mesh {
             }
             i0 = i1 + 1;
         }
-        a.stable_sort(&mut topo, |left, right| {
-            let key = |t: &Topo| crate::numeric::signed_word(t.index);
-            key(left).cmp(&key(right))
-        })?;
+        // Restore corner order in place. The faces partition the index
+        // buffer, so index is a permutation of 0..n. Each swap places one
+        // displaced corner in its final slot, with at most n swaps in total.
+        for i in 0..n {
+            while topo[i].index as usize != i {
+                let target = topo[i].index as usize;
+                topo.swap(i, target);
+            }
+        }
         for &(begin, count) in &self.faces {
             for i in 0..count {
                 let t = &mut topo[(begin + i) as usize];
@@ -633,8 +636,7 @@ impl Mesh {
             |index: u32| -> u32 { topo[topo[index as usize].prev as usize].twin };
         let mut normal_indices = a.filled(n, NO_INDEX)?;
         let mut next_index = 0u32;
-        for vi in 0..self.num_vertices {
-            let original_start = self.vertex_first_index[vi];
+        for &original_start in &self.vertex_first_index[..self.num_vertices] {
             if original_start == NO_INDEX {
                 continue;
             }
@@ -882,13 +884,15 @@ fn read_mesh(env: &MeshEnv<'_, '_>, node: usize) -> Result<Mesh, Error> {
             .find_str(node, b"MaterialAssignation")?
             .unwrap_or_default();
         if mapping == b"ByPolygon" {
-            m.face_material = env
-                .find_ints(node, b"Materials")?
-                .map(|v| {
-                    env.allocation
-                        .collect(v.into_iter().map(crate::numeric::index_word))
-                })
-                .transpose()?;
+            if let Some(values) = env.find_ints(node, b"Materials")? {
+                // Slots are per face. Keep the usual default slot for
+                // missing entries and ignore padding past the final face.
+                let mut slots = env.allocation.filled(m.faces.len(), 0)?;
+                for (slot, value) in slots.iter_mut().zip(values) {
+                    *slot = crate::numeric::index_word(value);
+                }
+                m.face_material = Some(slots);
+            }
         } else if mapping == b"AllSame" {
             let material = env
                 .find_ints(node, b"Materials")?
@@ -1234,8 +1238,7 @@ pub(crate) fn convert_mesh(
 
     // `ufbxi_finalize_scene`.
     if !m.normal.exists {
-        let vertex_indices = a.collect(m.position.indices.iter().copied())?;
-        m.generate_normals(&vertex_indices, a)?;
+        m.generate_normals(a)?;
     }
     let num_faces = m.faces.len();
     let num_materials = links.materials.len();
@@ -1669,18 +1672,49 @@ mod tests {
             vertex_first_index: vec![0, 1, 2, 5],
             ..Mesh::default()
         };
-        let vi = m.position.indices.clone();
-        m.generate_normals(&vi, &Budget::new(usize::MAX)).unwrap();
+        m.generate_normals(&Budget::new(usize::MAX)).unwrap();
         assert_eq!(m.normal.values.len(), 18);
         assert!(m.normal.values.chunks(3).all(|n| n == [0.0, 0.0, 1.0]));
         assert!(!m.normal.unique_per_vertex);
         // Face smoothing merges the shared corners: 4 normals for 4 vertices.
         m.face_smoothing = Some(vec![true, true]);
-        m.generate_normals(&vi, &Budget::new(usize::MAX)).unwrap();
+        m.generate_normals(&Budget::new(usize::MAX)).unwrap();
         assert_eq!(m.normal.values.len(), 12);
         assert!(m.normal.unique_per_vertex);
+        // The same undirected edge occurs twice in the authored edge
+        // list. The last flag wins for both incident triangles.
+        m.face_smoothing = None;
+        m.edges = Some(vec![[1, 2], [3, 4]]);
+        m.edge_smoothing = Some(vec![true, false]);
+        m.generate_normals(&Budget::new(usize::MAX)).unwrap();
+        assert_eq!(m.normal.indices, [0, 2, 3, 4, 1, 5]);
+        m.edge_smoothing = Some(vec![false, true]);
+        m.generate_normals(&Budget::new(usize::MAX)).unwrap();
+        assert_eq!(m.normal.indices, [0, 1, 2, 2, 1, 3]);
         let mut ix = m.position.indices.clone();
         flip(&mut ix, &m.faces);
         assert_eq!(ix, [0, 2, 1, 2, 3, 1]);
+    }
+
+    #[test]
+    fn an_edge_shared_by_three_faces_has_no_normal_twin() {
+        // Deliberately permute vertex IDs and alternate edge directions.
+        let mut m = Mesh {
+            num_vertices: 5,
+            num_indices: 9,
+            faces: vec![(0, 3), (3, 3), (6, 3)],
+            position: Attrib {
+                exists: true,
+                values: vec![0., 0., 0., 0., 0., 1., 0., 1., 0., 0., -1., 0., 1., 0., 0.],
+                indices: vec![4, 0, 2, 0, 4, 3, 4, 0, 1],
+                unique_per_vertex: true,
+            },
+            vertex_first_index: vec![1, 8, 2, 5, 0],
+            face_smoothing: Some(vec![true; 3]),
+            ..Mesh::default()
+        };
+        m.generate_normals(&Budget::new(usize::MAX)).unwrap();
+        assert_eq!(m.normal.indices, [4, 0, 2, 5, 6, 3, 7, 8, 1]);
+        assert_eq!(m.normal.values.len(), 9 * 3);
     }
 }

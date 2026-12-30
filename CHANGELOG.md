@@ -8,51 +8,98 @@ All notable changes to this crate are documented here. The format follows
 
 ### Added
 
-- `cache` module and `Scene::write_cache`: a versioned, disposable binary
+- Add a WebAssembly example with a local file picker, mesh preview, worker
+  import, animation sampling and Chromium tests. The browser dependencies
+  live in a separate example workspace.
+- Add `cache` and `Scene::write_cache` for a versioned, disposable binary
   sidecar (`fbx-rs-scene-cache/1`) of a loaded scene. `cache::read` returns the
   scene only when the key (format version, crate version, load options, limits
-  and a caller-supplied digest of the source file) matches byte for byte; any
+  and a caller-supplied digest of the source file) matches byte for byte. Any
   other key is a typed miss, and truncated or malformed bytes are `Corrupt`.
   Reads are bounded by `Limits::max_allocation`. Writing a read scene back
-  reproduces the sidecar bit for bit.
-- Add `Scene::import_report()`: the axis and unit conversion applied
+  reproduces the sidecar bit for bit. Existing 0.1.4 development sidecars
+  miss on the crate version and must be rebuilt from source.
+- Add `Scene::import_report()` to inspect the axis and unit conversion applied
   (source and target axes and units, geometry scale, root rotation, mirror
   axis), generated scale helper nodes, baked geometric transforms, per-mesh
   degenerate triangles, boundary and non-manifold edges, skipped point and
   line faces, generated normals and missing UVs, and material texture links
   with embedded, file name and unresolved flags.
 - Add the optional `meshoptimizer` feature (off by default) with
-  `Mesh::to_meshopt()`: validated 32-bit positions, normals, UVs and signed
+  `Mesh::to_meshopt()` for validated 32-bit positions, normals, UVs and signed
   tangents, welded where every emitted attribute is bitwise equal, with
   degenerate triangles dropped and the triangle list grouped by material
   slot. Views for meshoptimizer-rs 0.2 positions and attributes, and the
   `meshopt_lod` example (attribute-aware simplification on an FBX file).
-- Add `MeshDataError` and `Error::MeshData`: inconsistent or non-finite mesh
-  data is a typed error instead of a panic.
+- Report inconsistent or non-finite mesh data through `MeshDataError` and
+  `Error::MeshData`.
 
 ### Changed
 
-- Lower peak memory of `load` on node-heavy files: element connections are
+- Speed up first loads of binary rigs. Read standard animation keys
+  and XYZ channel defaults without reconstructing temporary objects.
+  Reuse a bounded amount of decompressed animation data during a load.
+  Identical compressed key arrays can reuse validated bytes. Standard XYZ
+  defaults go directly into the animation property table.
+  Mesh extraction also reuses the validated object order. The public scene
+  and cache format stay the same.
+- Lower peak memory of `load` on node-heavy files. Element connections are
   kept in one shared table, element keys are formatted on demand, and the DOM
   and node projections are freed as soon as publication no longer reads them.
-  Output is unchanged.
-- Faster loading with unchanged output: each property list is decoded once
-  per load and later reads copy it; template defaults used by animation
-  evaluation are stored once per template instead of once per object; ASCII
+- Improve loading speed. Each property list is decoded once
+  per load and later reads copy it. Template defaults used by animation
+  evaluation are stored once per template instead of once per object. ASCII
   integers and short decimals skip the general number parser when the result
-  is provably identical; binary words are read as fixed-width integers; one
+  is provably identical. Binary words are read as fixed-width integers. One
   decompressor is reused per document.
-- The fixed-corpus load benchmark uses 23.6% fewer instructions; see
+- The load optimizations used 23.6% fewer instructions on the fixed corpus
+  before the 0.1.5 compatibility changes. See
   [the performance report](docs/LOAD-PERFORMANCE.md) for stage attribution,
   reference comparisons and remaining performance limits.
 
+## [0.1.5] - 2026-12-30
+
+### Added
+
+- `load_detailed` reports `Error::UnsupportedVersion { version }` for recognized
+  unsupported input versions. Existing loaders retain their parse errors.
+
+### Changed
+
+- Generate missing normals with one in-place edge sort and a linear pass
+  to restore corner order. This removes the second sort, its temporary
+  storage and a copy of the position indices.
+
 ### Fixed
 
+- Preserve per-instance geometry transforms for shared meshes in the
+  loaded scene and evaluated poses. Child nodes inherit the node transform
+  without the attachment offset.
+- Import inline materials from pre-6.0 models with their local face slots,
+  authored colors, shininess and shader names. Keep `Alpha` and `Reflectivity`
+  accessible through `Material::source_property`.
+- Ignore placeholder vertices on typed legacy models such as MotionBuilder
+  camera switchers. A plain model can still carry an inline mesh.
+- Keep MotionBuilder timeline tracks when their editor root is implicit.
+  The missing editor link is omitted from the scene graph.
+- Load plain `String` and `KString` paths in unknown encodings. Keep
+  non-UTF-8 bytes in `value_blob` and leave `value_str` empty.
+- Read length-checked single-field binary metadata and UTF-8 string values
+  from Revit and MotionBuilder files. Preserve qualified object names.
+- Accept empty legacy normal lists from Blender and keep creator metadata
+  consistent across line endings.
+- Read ASCII records with CR, LF or CRLF line endings, including comments
+  and child blocks on a separate line. Preserve line breaks inside strings.
+- Ignore nested ASCII metadata named `FBXHeaderExtension`. In old binary
+  containers, read the logical version from its own integer field only,
+  including 16-bit integers. Empty fields can no longer borrow a sibling value.
+- Reject impossible binary property counts and truncated ASCII array lengths
+  before reserving their buffers. Check the property limit before ASCII arrays.
 - Sort baked properties in place without allocator scratch, preserving object
   and property order.
 - Propagate allocation and resource-limit refusals from mesh conversion instead
   of returning a scene with an empty mesh. Invalid geometry still loads with
-  conversion warnings, matching ufbx; document this on `load` and `Scene::warnings`.
+  conversion warnings. See `load` and `Scene::warnings`.
 
 ## [0.1.4] - 2026-11-01
 
@@ -225,7 +272,8 @@ All notable changes to this crate are documented here. The format follows
   preserving each weight's association with its vertex.
 - Reject animation-connection cycles, including disconnected cycles and self-links.
 
-[Unreleased]: https://github.com/Tavrin/fbx-rs/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/Tavrin/fbx-rs/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/Tavrin/fbx-rs/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/Tavrin/fbx-rs/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/Tavrin/fbx-rs/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/Tavrin/fbx-rs/compare/v0.1.1...v0.1.2

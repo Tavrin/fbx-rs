@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>FBX Inspector · fbx-rs</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg width="35" height="38" viewBox="0 0 36 38" aria-hidden="true">
+        <path fill="#cb4e1b" d="M1 10 18 1l17 9-17 9z"/>
+        <path fill="#ec722d" d="M1 14 16 22v15L1 29z"/>
+        <path fill="#963d1b" d="m20 22 15-8v15l-15 8z"/>
+      </svg>
+      <span>fbx-rs</span>
+      <span class="tag">WebAssembly</span>
+    </div>
+    <button id="sample">Load sample</button>
+    <input id="file" type="file" accept=".fbx" hidden>
+    <button id="open"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18" aria-hidden="true"><path d="M3 16v5h18v-5M12 16V3m-6 6 6-6 6 6"/></svg>Open FBX</button>
+  </header>
+  <main>
+    <section class="intro">
+      <h1>FBX Inspector</h1>
+      <p>Drop a file anywhere to inspect it locally. Your model stays in this tab.</p>
+    </section>
+    <p id="message" role="status" hidden></p>
+    <div class="workspace">
+      <section id="viewport" aria-label="Local mesh preview">
+        <canvas tabindex="0" aria-label="Mesh preview. Use arrow keys or drag to rotate."></canvas>
+        <div class="controls">
+          <button id="wire" aria-pressed="false">Wireframe</button>
+          <button id="reset">Reset view</button>
+        </div>
+        <span id="empty" hidden>No triangles to display</span>
+        <div class="caption"><span id="view-label"></span><span>Drag to rotate</span></div>
+      </section>
+      <aside>
+        <div class="summary">
+          <div class="eyebrow">Source file</div>
+          <h2 id="name">Loading…</h2>
+          <div id="info"></div>
+        </div>
+        <div class="group">
+          <h3>Scene</h3>
+          <dl>
+            <dt>Meshes</dt><dd id="meshes">—</dd>
+            <dt>Triangles</dt><dd id="triangles">—</dd>
+            <dt>Materials</dt><dd id="materials">—</dd>
+            <dt>Skin clusters</dt><dd id="clusters">—</dd>
+            <dt>Animation stacks</dt><dd id="stacks">—</dd>
+            <dt>Nodes in pose</dt><dd id="poseNodes">—</dd>
+          </dl>
+        </div>
+        <div class="group">
+          <h3>Worker</h3>
+          <dl>
+            <dt>Import time</dt><dd id="elapsed">—</dd>
+            <dt>WASM memory at start</dt><dd id="initial">—</dd>
+            <dt>After import</dt><dd id="loaded">—</dd>
+          </dl>
+          <p>Linear memory capacity includes the input copy. Timing excludes preview and pose evaluation.</p>
+        </div>
+      </aside>
+    </div>
+    <footer><span>Preview shows the largest mesh in local space.</span><a id="download" download="Ridgeline.fbx">Download sample FBX ↓</a></footer>
+  </main>
+</body>
+</html>

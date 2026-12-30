@@ -1610,3 +1610,34 @@ impl Codec for Map<Vec<u8>, EvaluatedProperty> {
         Ok(map)
     }
 }
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn prior_importer_version_misses_even_with_identical_source_and_format() {
+        let options = LoadOptions::default();
+        let limits = Limits::default();
+        let scene = crate::load(
+            b"; FBX 7.4.0 project file\nFBXHeaderExtension: { FBXVersion: 7400 }\nObjects: { }\nConnections: { }\n",
+            &options,
+        )
+        .unwrap();
+        let current = CacheKey::new(b"version-test", &options, &limits).unwrap();
+        let mut previous = current.clone();
+        // Keep the layout, options, limits and source digest identical.
+        // Rebuild only the length-prefixed crate version after the format.
+        let version = env!("CARGO_PKG_VERSION").as_bytes();
+        assert_eq!(usize::from(previous.bytes[4]), version.len());
+        assert_eq!(&previous.bytes[5..5 + version.len()], version);
+        previous.bytes.splice(4..5 + version.len(), *b"\x050.1.4");
+        let mut sidecar = Vec::new();
+        scene.write_cache(&previous, &mut sidecar).unwrap();
+        assert_eq!(read(&sidecar, &previous, &limits).unwrap(), scene);
+        assert_eq!(
+            read(&sidecar, &current, &limits).unwrap_err(),
+            ReadError::Miss(MissReason::Key)
+        );
+    }
+}

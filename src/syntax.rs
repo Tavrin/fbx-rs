@@ -154,33 +154,64 @@ impl<'a> Reader<'a> {
         self.pos = end;
         Ok(bytes)
     }
-    /// An unsigned `n`-byte word (`n` is 1, 2, 4 or 8) in the file byte order.
-    fn num(&mut self, n: usize) -> Result<u64, Error> {
-        let be = self.be;
-        let data = self.take(n)?;
-        Ok(match (data.len(), be) {
-            (1, _) => u64::from(data[0]),
-            (2, false) => u64::from(u16::from_le_bytes([data[0], data[1]])),
-            (2, true) => u64::from(u16::from_be_bytes([data[0], data[1]])),
-            (4, false) => u64::from(u32::from_le_bytes(word(data))),
-            (4, true) => u64::from(u32::from_be_bytes(word(data))),
-            (8, false) => u64::from_le_bytes(word(data)),
-            (8, true) => u64::from_be_bytes(word(data)),
-            _ => {
-                let mut result = 0u64;
-                for (i, &b) in data.iter().enumerate() {
-                    result = if be {
-                        (result << 8) | u64::from(b)
-                    } else {
-                        result | u64::from(b) << (i * 8)
-                    };
-                }
-                result
-            }
+    #[inline]
+    fn byte(&mut self) -> Result<u8, Error> {
+        Ok(self.take(1)?[0])
+    }
+    #[inline]
+    fn i16(&mut self) -> Result<i16, Error> {
+        let v = word(self.take(2)?);
+        Ok(if self.be {
+            i16::from_be_bytes(v)
+        } else {
+            i16::from_le_bytes(v)
         })
     }
-    fn usize(&mut self, n: usize) -> Result<usize, Error> {
-        usize::try_from(self.num(n)?).map_err(|_| Error::LimitExceeded { what: "length" })
+    #[inline]
+    fn u32(&mut self) -> Result<u32, Error> {
+        let v = word(self.take(4)?);
+        Ok(if self.be {
+            u32::from_be_bytes(v)
+        } else {
+            u32::from_le_bytes(v)
+        })
+    }
+    #[inline]
+    fn u64(&mut self) -> Result<u64, Error> {
+        let v = word(self.take(8)?);
+        Ok(if self.be {
+            u64::from_be_bytes(v)
+        } else {
+            u64::from_le_bytes(v)
+        })
+    }
+    /// Read the node end, property count, property bytes and name length.
+    /// Both passes use one bounds check for the common 13-byte header.
+    #[inline]
+    fn header(&mut self, width: usize) -> Result<[usize; 4], Error> {
+        if width == 4 {
+            let bytes = self.take(13)?;
+            let read = |b| {
+                (if self.be {
+                    u32::from_be_bytes(b)
+                } else {
+                    u32::from_le_bytes(b)
+                }) as usize
+            };
+            Ok([
+                read(word(bytes)),
+                read(word(&bytes[4..])),
+                read(word(&bytes[8..])),
+                usize::from(bytes[12]),
+            ])
+        } else {
+            // Validate each wider field before advancing to the next one.
+            // A 64-bit offset may not fit on wasm32.
+            let mut field = || {
+                usize::try_from(self.u64()?).map_err(|_| Error::LimitExceeded { what: "length" })
+            };
+            Ok([field()?, field()?, field()?, usize::from(self.byte()?)])
+        }
     }
 }
 /// The first `N` bytes of `data` as an array; `data` holds at least `N` bytes.
@@ -323,31 +354,318 @@ impl<'a> CompactConnection<'a> {
         c
     }
 }
+#[derive(Clone, Copy)]
+struct RetainedStream<'a> {
+    source: &'a [u8],
+    index: usize,
+}
+
+// Rig exporters often repeat a complete key-time stream across axes, or
+// the same constant values across bones. Index only buffers already retained
+// by the lean reader. The table borrows the input and owns no payload.
+#[derive(Default)]
+struct CurveReuse<'a> {
+    recent: [[Option<RetainedStream<'a>>; 8]; 2],
+    // Property index and compressed stream for this curve's time/value pair.
+    pending: [Option<(usize, &'a [u8])>; 2],
+}
+
+impl<'a> CurveReuse<'a> {
+    fn bucket(source: &[u8]) -> usize {
+        // The last byte of the zlib checksum selects a candidate only.
+        usize::from(source.last().copied().unwrap_or_default() & 7)
+    }
+
+    fn lookup<'b>(
+        &mut self,
+        name: &[u8],
+        property: usize,
+        source: &'a [u8],
+        len: usize,
+        pool: &'b [Vec<u8>],
+    ) -> Option<&'b [u8]> {
+        let slot = match name {
+            b"KeyTime" => 0,
+            b"KeyValueFloat" => 1,
+            _ => return None,
+        };
+        self.pending[slot] = Some((property, source));
+        let previous = self.recent[slot][Self::bucket(source)]?;
+        let decoded = pool.get(previous.index)?;
+        (decoded.len() == len && previous.source == source).then_some(decoded.as_slice())
+    }
+
+    fn retained(&mut self, slot: usize, property: usize, index: usize) {
+        if let Some(&Some((p, source))) = self.pending.get(slot) {
+            // A nested or duplicate field must never associate an unrelated
+            // stream with this buffer. Only the exact retained property counts.
+            if p == property {
+                self.recent[slot][Self::bucket(source)] = Some(RetainedStream { source, index });
+            }
+        }
+    }
+}
+
+// At object close, remember only validated array shapes and offsets.
+// A zero offset requests restoration. Neither the counts nor this index
+// require scanning values.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CurveSummary {
+    pub(crate) children: u32,
+    pub(crate) counts: [u32; 5],
+    offsets: [u32; 5],
+    // Bit i means offsets[i] is a one-based index in the inflated table.
+    owned: u8,
+}
+
+impl CurveSummary {
+    fn read(doc: &Document<'_>, node: usize, input: &[u8]) -> Option<Self> {
+        if doc.nodes[node].name != b"AnimationCurve" {
+            return None;
+        }
+        let mut children = 0u32;
+        let mut counts = [0; 5];
+        let mut offsets = [0; 5];
+        let mut owned = 0u8;
+        let mut seen = 0u8;
+        // At the closing record the tail contains only this object's subtree.
+        for child in &doc.nodes[node + 1..] {
+            if child.parent != Some(node) {
+                continue;
+            }
+            children = children.checked_add(1)?;
+            let slot = match child.name {
+                b"KeyTime" => 0,
+                b"KeyValueFloat" => 1,
+                b"KeyAttrFlags" => 2,
+                b"KeyAttrDataFloat" => 3,
+                b"KeyAttrRefCount" => 4,
+                b"Pre-Extrapolation" | b"Post-Extrapolation" => return None,
+                _ => continue,
+            };
+            if seen & (1 << slot) != 0 {
+                return None;
+            }
+            seen |= 1 << slot;
+            let [Property::Array {
+                kind,
+                count,
+                big_endian,
+                bytes,
+            }] = &doc.properties[child.properties.clone()]
+            else {
+                return None;
+            };
+            counts[slot] = u32::try_from(*count).ok()?;
+            if !*big_endian && *kind == b"lfifi"[slot] {
+                if let Cow::Borrowed(bytes) = bytes {
+                    // Both slices come from the same input. Re-slice that
+                    // input with checked offsets when the reader asks.
+                    offsets[slot] = bytes
+                        .as_ptr()
+                        .addr()
+                        .checked_sub(input.as_ptr().addr())
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0);
+                } else {
+                    // Temporarily name the source property until retain()
+                    // moves this buffer out of the soon-to-be truncated DOM.
+                    owned |= 1 << slot;
+                    offsets[slot] = u32::try_from(child.properties.start).ok()?;
+                }
+            }
+        }
+        (seen == 0b11111).then_some(Self {
+            children,
+            counts,
+            offsets,
+            owned,
+        })
+    }
+    fn retain(
+        &mut self,
+        doc: &mut Document<'_>,
+        pool: &mut Vec<Vec<u8>>,
+        reuse: &mut CurveReuse<'_>,
+        left: &mut usize,
+        total: &mut usize,
+        limit: usize,
+    ) -> Result<(), Error> {
+        for (i, offset) in self.offsets.iter_mut().enumerate() {
+            if self.owned & (1 << i) == 0 {
+                continue;
+            }
+            let property = std::mem::take(offset) as usize;
+            let Property::Array {
+                bytes: Cow::Owned(data),
+                ..
+            } = &mut doc.properties[property]
+            else {
+                return Err(Error::InvalidFormat);
+            };
+            // The payload is already charged. Moving it before the DOM
+            // refund retains that charge. Include room for geometric growth
+            // of the additional table in the local retention cap.
+            let cost = data.capacity().saturating_add(4 * size_of::<Vec<u8>>());
+            if cost > *left {
+                continue;
+            }
+            *left -= cost;
+            push(pool, std::mem::take(data), total, limit)?;
+            reuse.retained(i, property, pool.len() - 1);
+            *offset = u32::try_from(pool.len())
+                .map_err(|_| Error::LimitExceeded { what: "allocation" })?;
+        }
+        Ok(())
+    }
+    fn array<'a>(&self, deferred: &'a DeferredData<'_>, slot: usize) -> Option<&'a [u8]> {
+        let start = self.offsets[slot] as usize;
+        if start == 0 {
+            return None;
+        }
+        let size = (self.counts[slot] as usize).checked_mul(if slot == 0 { 8 } else { 4 })?;
+        if self.owned & (1 << slot) != 0 {
+            let item = deferred.inflated.get(start - 1)?;
+            return (item.len() == size).then_some(item.as_slice());
+        }
+        deferred.input.get(start..start.checked_add(size)?)
+    }
+}
+
+pub(crate) fn curve_range(values: impl IntoIterator<Item = f64>) -> (f64, f64) {
+    values
+        .into_iter()
+        .fold(None::<(f64, f64)>, |acc, x| {
+            Some(acc.map_or((x, x), |(a, b)| {
+                (if a < x { a } else { x }, if b > x { b } else { x })
+            }))
+        })
+        .unwrap_or((0., 0.))
+}
+
+// Both summaries fit in the same deferred record. Retain the bits only
+// when all three channel records match the standard numeric layout exactly.
+enum DeferredSummary {
+    Curve(CurveSummary),
+    Xyz([u64; 3]),
+    Other,
+}
+
+fn xyz_bits(doc: &Document<'_>, node: usize) -> Option<[u64; 3]> {
+    let [container, x, y, z] = &doc.nodes[node + 1..] else {
+        return None;
+    };
+    if container.name != b"Properties70"
+        || container.parent != Some(node)
+        || !container.properties.is_empty()
+    {
+        return None;
+    }
+    let mut result = [0; 3];
+    for (i, child) in [x, y, z].into_iter().enumerate() {
+        if child.name != b"P" || child.parent != Some(node + 1) {
+            return None;
+        }
+        let [Property::String(name), Property::String(ty), Property::String(sub), Property::String(flags), Property::F64(bits)] =
+            &doc.properties[child.properties.clone()]
+        else {
+            return None;
+        };
+        if name.as_ref() != XYZ_NAMES[i]
+            || ty.as_ref() != b"Number"
+            || !sub.is_empty()
+            || flags.as_ref() != b"A"
+        {
+            return None;
+        }
+        result[i] = *bits;
+    }
+    Some(result)
+}
+
+pub(crate) const XYZ_NAMES: [&[u8]; 3] = [b"d|X", b"d|Y", b"d|Z"];
+
+struct DeferredRecord {
+    node: usize,
+    start: usize,
+    end: usize,
+    summary: DeferredSummary,
+}
+
 #[derive(Default)]
 pub(crate) struct DeferredData<'a> {
     input: &'a [u8],
-    records: Vec<(usize, usize, usize)>,
-    ordinals: Vec<usize>,
+    records: Vec<DeferredRecord>,
+    inflated: Vec<Vec<u8>>,
+    // Source ordinals during scene indexing. The same allocation then
+    // maps retained node indices to deferred records for animation reads.
+    node_index: Vec<usize>,
+    records_indexed: bool,
     pub(crate) connections: Vec<CompactConnection<'a>>,
 }
 impl<'a> DeferredData<'a> {
     pub(crate) fn ordinal(&self, node: usize) -> Result<usize, Error> {
-        match self.ordinals.get(node) {
+        if self.records_indexed {
+            return Err(Error::InvalidFormat);
+        }
+        match self.node_index.get(node) {
             Some(&ordinal) => Ok(ordinal),
             None => node
                 .checked_add(1)
                 .ok_or(Error::LimitExceeded { what: "nodes" }),
         }
     }
+    /// Call after all original ordinals have been copied to scene elements
+    /// and connections. Indexing uses no additional heap storage.
+    pub(crate) fn index_records(&mut self) {
+        if self.records.is_empty() {
+            return;
+        }
+        self.node_index.fill(usize::MAX);
+        for (i, record) in self.records.iter().enumerate() {
+            // Every deferred record retains its parent in the compact DOM.
+            self.node_index[record.node] = i;
+        }
+        self.records_indexed = true;
+    }
+    fn record(&self, node: usize) -> Option<&DeferredRecord> {
+        let i = if self.records_indexed {
+            *self.node_index.get(node)?
+        } else {
+            self.records.binary_search_by_key(&node, |r| r.node).ok()?
+        };
+        self.records.get(i)
+    }
+    pub(crate) fn curve_summary(&self, node: usize) -> Option<&CurveSummary> {
+        match &self.record(node)?.summary {
+            DeferredSummary::Curve(curve) => Some(curve),
+            _ => None,
+        }
+    }
+    pub(crate) fn xyz(&self, node: usize) -> Option<[u64; 3]> {
+        match &self.record(node)?.summary {
+            DeferredSummary::Xyz(bits) => Some(*bits),
+            _ => None,
+        }
+    }
+    pub(crate) fn curve_values(&self, node: usize) -> Option<&[[u8; 4]]> {
+        self.curve_summary(node)?
+            .array(self, 1)
+            .map(|v| v.as_chunks::<4>().0)
+    }
+    pub(crate) fn curve_arrays(&self, node: usize) -> Option<[&[u8]; 5]> {
+        let summary = self.curve_summary(node)?;
+        let get = |slot| summary.array(self, slot);
+        Some([get(0)?, get(1)?, get(2)?, get(3)?, get(4)?])
+    }
     pub(crate) fn restore(
         &self,
         node: usize,
         limits: &Limits,
     ) -> Result<Option<RestoredObject<'a>>, Error> {
-        let Ok(i) = self.records.binary_search_by_key(&node, |r| r.0) else {
+        let Some(&DeferredRecord { start, end, .. }) = self.record(node) else {
             return Ok(None);
         };
-        let (_, start, end) = self.records[i];
         let (mut doc, _) = parse_binary_inner(self.input, limits, Some(start..end), false)?;
         // Retained-array interpretation depends on the Objects > AnimationCurve
         // ancestry, not just each child's spelling. Restore that context too.
@@ -495,10 +813,7 @@ fn compact_capacities(
     let mut pending: Option<(usize, usize, bool, bool)> = None;
     let mut connections = 0usize;
     loop {
-        let end = r.usize(width)?;
-        let count = r.usize(width)?;
-        let bytes = r.usize(width)?;
-        let name_len = r.usize(1)?;
+        let [end, count, bytes, name_len] = r.header(width)?;
         if end == 0 {
             if count != 0 || bytes != 0 || name_len != 0 {
                 return Err(Error::InvalidFormat);
@@ -549,7 +864,9 @@ fn compact_capacities(
         }
         let name = r.take(name_len)?;
         let prop_end = r.pos.checked_add(bytes).ok_or(Error::Truncated)?;
-        if prop_end > end {
+        // Even a boolean has a one-byte type tag and one data byte.
+        // Validate the count before using it to size the compact DOM.
+        if prop_end > end || count > bytes / 2 {
             return Err(Error::InvalidFormat);
         }
         r.pos = prop_end;
@@ -608,6 +925,31 @@ fn compact_capacities(
         connections,
     })
 }
+fn inflate_exact(
+    inflater: &mut miniz_oxide::inflate::core::DecompressorOxide,
+    source: &[u8],
+    out: &mut [u8],
+) -> Result<(), Error> {
+    use miniz_oxide::inflate::{
+        core::{decompress, inflate_flags},
+        TINFLStatus,
+    };
+    // Reset the stream state. The decoder overwrites its tables before use.
+    inflater.init();
+    let (status, consumed, written) = decompress(
+        inflater,
+        source,
+        out,
+        0,
+        inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER
+            | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+    );
+    if status != TINFLStatus::Done || consumed != source.len() || written != out.len() {
+        return Err(Error::BadCompression);
+    }
+    Ok(())
+}
+
 fn parse_binary_inner<'a>(
     input: &'a [u8],
     limits: &Limits,
@@ -627,7 +969,7 @@ fn parse_binary_inner<'a>(
         pos: 23,
         be: endian == 1,
     };
-    let version = u32::try_from(r.num(4)?).map_err(|_| Error::InvalidFormat)?;
+    let version = r.u32()?;
     if !supported_version(version) && !(3000..MIN_VERSION).contains(&version) {
         return Err(Error::UnsupportedVersion { v: version });
     }
@@ -640,7 +982,9 @@ fn parse_binary_inner<'a>(
     let mut deferred = DeferredData {
         input,
         records: Vec::new(),
-        ordinals: Vec::new(),
+        inflated: Vec::new(),
+        node_index: Vec::new(),
+        records_indexed: false,
         connections: Vec::new(),
     };
     // (retained node, end of its properties, source start, source end, eligible).
@@ -669,7 +1013,7 @@ fn parse_binary_inner<'a>(
         )
         .map_err(allocation_error)?;
         crate::allocation::reserve(
-            &mut deferred.ordinals,
+            &mut deferred.node_index,
             nodes,
             &mut total,
             limits.max_allocation,
@@ -691,16 +1035,18 @@ fn parse_binary_inner<'a>(
         .map_err(allocation_error)?;
     }
     let mut elements = 0usize;
+    // Keep at most a small share of the existing allocation budget to
+    // avoid inflating common animation arrays multiple times. Beyond it
+    // we still validate all data and restore individual records on demand.
+    let mut keep_bytes = (limits.max_allocation / 32).min(8 << 20);
     let mut decompressed = 0usize;
     // One decompressor per document: creating one zero-fills several KiB of
     // tables, which dominated small compressed arrays.
+    let mut reuse = CurveReuse::default();
     let mut inflater = miniz_oxide::inflate::core::DecompressorOxide::new();
     loop {
         let source_start = r.pos;
-        let end = r.usize(width)?;
-        let count = r.usize(width)?;
-        let property_bytes = r.usize(width)?;
-        let name_len = r.usize(1)?;
+        let [end, count, property_bytes, name_len] = r.header(width)?;
         if end == 0 {
             if count != 0 || property_bytes != 0 || name_len != 0 {
                 return Err(Error::InvalidFormat);
@@ -709,9 +1055,25 @@ fn parse_binary_inner<'a>(
                 if r.pos != parent_end {
                     return Err(Error::InvalidFormat);
                 }
-                if let Some((node, prop_end, start, end, eligible, _)) = pending {
+                if let Some((node, prop_end, start, end, eligible, is_value)) = pending {
                     if node == parent {
                         if eligible {
+                            let summary = if is_value {
+                                xyz_bits(&doc, node)
+                                    .map_or(DeferredSummary::Other, DeferredSummary::Xyz)
+                            } else if let Some(mut info) = CurveSummary::read(&doc, node, input) {
+                                info.retain(
+                                    &mut doc,
+                                    &mut deferred.inflated,
+                                    &mut reuse,
+                                    &mut keep_bytes,
+                                    &mut total,
+                                    limits.max_allocation,
+                                )?;
+                                DeferredSummary::Curve(info)
+                            } else {
+                                DeferredSummary::Other
+                            };
                             let released =
                                 doc.properties[prop_end..].iter().try_fold(0usize, |n, p| {
                                     n.checked_add(owned_property_bytes(p)?)
@@ -719,12 +1081,17 @@ fn parse_binary_inner<'a>(
                                 })?;
                             doc.properties.truncate(prop_end);
                             doc.nodes.truncate(node + 1);
-                            deferred.ordinals.truncate(node + 1);
+                            deferred.node_index.truncate(node + 1);
                             total = total.checked_sub(released).ok_or(Error::InvalidFormat)?;
                             crate::allocation::release_live(released);
                             push(
                                 &mut deferred.records,
-                                (node, start, end),
+                                DeferredRecord {
+                                    node,
+                                    start,
+                                    end,
+                                    summary,
+                                },
                                 &mut total,
                                 limits.max_allocation,
                             )?;
@@ -776,32 +1143,22 @@ fn parse_binary_inner<'a>(
             }
         }
         let props_end = r.pos.checked_add(property_bytes).ok_or(Error::Truncated)?;
-        if props_end > end {
+        if props_end > end || count > property_bytes / 2 {
             return Err(Error::InvalidFormat);
         }
         let start = doc.properties.len();
         for _ in 0..count {
-            let kind = u8::try_from(r.num(1)?).map_err(|_| Error::InvalidFormat)?;
+            let kind = r.byte()?;
             let property = match kind {
-                b'Y' => Property::I16(i16::from_ne_bytes(
-                    u16::try_from(r.num(2)?)
-                        .map_err(|_| Error::InvalidFormat)?
-                        .to_ne_bytes(),
-                )),
-                b'C' => Property::Bool(u8::try_from(r.num(1)?).map_err(|_| Error::InvalidFormat)?),
-                b'B' => {
-                    Property::BoolAlt(u8::try_from(r.num(1)?).map_err(|_| Error::InvalidFormat)?)
-                }
-                b'I' => Property::I32(i32::from_ne_bytes(
-                    u32::try_from(r.num(4)?)
-                        .map_err(|_| Error::InvalidFormat)?
-                        .to_ne_bytes(),
-                )),
-                b'F' => Property::F32(u32::try_from(r.num(4)?).map_err(|_| Error::InvalidFormat)?),
-                b'D' => Property::F64(r.num(8)?),
-                b'L' => Property::I64(i64::from_ne_bytes(r.num(8)?.to_ne_bytes())),
+                b'Y' => Property::I16(r.i16()?),
+                b'C' => Property::Bool(r.byte()?),
+                b'B' => Property::BoolAlt(r.byte()?),
+                b'I' => Property::I32(i32::from_ne_bytes(r.u32()?.to_ne_bytes())),
+                b'F' => Property::F32(r.u32()?),
+                b'D' => Property::F64(r.u64()?),
+                b'L' => Property::I64(i64::from_ne_bytes(r.u64()?.to_ne_bytes())),
                 b'S' | b'R' => {
-                    let n = r.usize(4)?;
+                    let n = r.u32()? as usize;
                     if n > limits.max_string_length {
                         return Err(Error::LimitExceeded {
                             what: "string length",
@@ -815,7 +1172,7 @@ fn parse_binary_inner<'a>(
                     }
                 }
                 b'f' | b'd' | b'l' | b'i' | b'b' | b'c' => {
-                    let count = r.usize(4)?;
+                    let count = r.u32()? as usize;
                     elements = elements.checked_add(count).ok_or(Error::LimitExceeded {
                         what: "array elements",
                     })?;
@@ -824,8 +1181,8 @@ fn parse_binary_inner<'a>(
                             what: "array elements",
                         });
                     }
-                    let encoding = u32::try_from(r.num(4)?).map_err(|_| Error::InvalidFormat)?;
-                    let compressed_len = r.usize(4)?;
+                    let encoding = r.u32()?;
+                    let compressed_len = r.u32()? as usize;
                     let width = match kind {
                         b'f' | b'i' => 4,
                         b'd' | b'l' => 8,
@@ -856,17 +1213,21 @@ fn parse_binary_inner<'a>(
                                 limits.max_allocation,
                             )
                             .map_err(allocation_error)?;
-                            out.resize(len, 0);
-                            // `init` resets the stream state; the decoder
-                            // overwrites its tables before reading them.
-                            inflater.init();
-                            let (status, consumed, written) = miniz_oxide::inflate::core::decompress(&mut inflater, source, &mut out, 0,
-                                miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER | miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
-                            if status != miniz_oxide::inflate::TINFLStatus::Done
-                                || consumed != source.len()
-                                || written != len
-                            {
-                                return Err(Error::BadCompression);
+                            // Still charge, allocate and own every decoded array.
+                            let cached = pending.and_then(|_| {
+                                reuse.lookup(
+                                    name,
+                                    doc.properties.len(),
+                                    source,
+                                    len,
+                                    &deferred.inflated,
+                                )
+                            });
+                            if let Some(bytes) = cached {
+                                out.extend_from_slice(bytes);
+                            } else {
+                                out.resize(len, 0);
+                                inflate_exact(&mut inflater, source, &mut out)?;
                             }
                             Cow::Owned(out)
                         }
@@ -931,7 +1292,7 @@ fn parse_binary_inner<'a>(
         )?;
         if defer {
             push(
-                &mut deferred.ordinals,
+                &mut deferred.node_index,
                 seen_nodes,
                 &mut total,
                 limits.max_allocation,
@@ -944,6 +1305,7 @@ fn parse_binary_inner<'a>(
                 && stack.len() == 1
                 && doc.nodes[stack[0].0].name == b"Objects"
             {
+                reuse.pending = [None; 2];
                 pending = Some((
                     index,
                     doc.properties.len(),
@@ -971,7 +1333,10 @@ fn parse_binary_inner<'a>(
                 .iter()
                 .find(|n| n.parent == Some(header) && n.name == b"FBXVersion")
             {
-                let declared = match doc.properties.get(node.properties.start) {
+                // Empty nodes share their start offset with the next
+                // property. Only this record may declare the logical version.
+                let declared = match doc.properties[node.properties.clone()].first() {
+                    Some(Property::I16(v)) => u32::try_from(*v).ok(),
                     Some(Property::I32(v)) => u32::try_from(*v).ok(),
                     Some(Property::I64(v)) => u32::try_from(*v).ok(),
                     _ => None,
@@ -1040,6 +1405,9 @@ mod deferred_tests {
         record(name, 1, data, vec![])
     }
     fn fixture(custom: bool) -> Vec<u8> {
+        curve_fixture(custom, true)
+    }
+    fn curve_fixture(custom: bool, compressed: bool) -> Vec<u8> {
         let mut input = b"Kaydara FBX Binary  \x00\x1a\0".to_vec();
         input.extend_from_slice(&7400u32.to_le_bytes());
         let curves = (1..=2i64)
@@ -1058,6 +1426,19 @@ mod deferred_tests {
                     array("KeyAttrDataFloat", b'f', &[0; 16], 4),
                     array("KeyAttrRefCount", b'i', &2u32.to_le_bytes(), 4),
                 ];
+                if !compressed {
+                    for child in &mut children {
+                        let decoded =
+                            miniz_oxide::inflate::decompress_to_vec_zlib(&child.data[13..])
+                                .unwrap();
+                        child.data.truncate(5);
+                        child.data.extend_from_slice(&0u32.to_le_bytes());
+                        child.data.extend_from_slice(
+                            &u32::try_from(decoded.len()).unwrap().to_le_bytes(),
+                        );
+                        child.data.extend(decoded);
+                    }
+                }
                 if custom {
                     children.push(record("Properties70", 0, vec![], vec![]));
                 }
@@ -1070,6 +1451,78 @@ mod deferred_tests {
     }
 
     #[test]
+    fn direct_raw_curves_match_compressed_restoration() {
+        let raw = curve_fixture(false, false);
+        let full = fixture(false);
+        let (_, index) = parse_lean(&raw, &Limits::default()).unwrap();
+        assert_eq!(index.curve_values(1).unwrap().len(), 2);
+        assert_eq!(
+            index.curve_arrays(2).unwrap().map(|b| b.len()),
+            [16, 8, 4, 16, 4]
+        );
+        let a = crate::load(&raw, &Default::default()).unwrap();
+        let b = crate::load(&full, &Default::default()).unwrap();
+        assert_eq!(a.animation_curves(), b.animation_curves());
+        for limited in [
+            crate::Limits {
+                max_animation_work: 0,
+                ..Default::default()
+            },
+            crate::Limits {
+                max_animation_keys: 1,
+                ..Default::default()
+            },
+        ] {
+            let error = |bytes: &[u8]| {
+                crate::load_with_limits(bytes, &Default::default(), &limited).unwrap_err()
+            };
+            assert_eq!(error(&raw), error(&full));
+        }
+    }
+
+    #[test]
+    fn small_retention_budget_restores_remaining_compressed_arrays() {
+        let data = fixture(false);
+        let limits = Limits {
+            max_allocation: 8192,
+            ..Limits::default()
+        };
+        let (_, index) = parse_lean(&data, &limits).unwrap();
+        assert!(!index.inflated.is_empty());
+        assert!(index.curve_arrays(2).is_none());
+        let restored = index.restore(2, &limits).unwrap().unwrap();
+        assert_eq!(
+            restored.nodes[restored.object_node()].name,
+            b"AnimationCurve"
+        );
+    }
+
+    #[test]
+    fn deferred_index_reuses_ordinals_and_preserves_every_lookup() {
+        let limits = Limits::default();
+        for compressed in [false, true] {
+            let input = curve_fixture(false, compressed);
+            let (_, mut deferred) = parse_lean(&input, &limits).unwrap();
+            let original = deferred.node_index.as_ptr();
+            let before: Vec<_> = (0..=3)
+                .map(|i| deferred.record(i).map(|r| (r.start, r.end)))
+                .collect();
+            assert!(deferred.ordinal(2).is_ok());
+            deferred.index_records();
+            assert_eq!(deferred.node_index.as_ptr(), original);
+            assert!(deferred.ordinal(2).is_err());
+            for (i, expected) in before.into_iter().enumerate() {
+                assert_eq!(deferred.record(i).map(|r| (r.start, r.end)), expected);
+                assert_eq!(
+                    deferred.restore(i, &limits).unwrap().is_some(),
+                    expected.is_some()
+                );
+            }
+            assert!(deferred.record(usize::MAX).is_none());
+        }
+    }
+
+    #[test]
     fn compact_curves_restore_exact_values_and_source_ordinals() {
         let input = fixture(false);
         let full = parse(&input, &Limits::default()).unwrap();
@@ -1077,6 +1530,13 @@ mod deferred_tests {
         assert_eq!(compact.nodes.len(), 3);
         assert_eq!(deferred.records.len(), 2);
         for node in 1..=2 {
+            let summary = deferred.curve_summary(node).unwrap();
+            assert_eq!(summary.children, 5);
+            assert_eq!(summary.counts, [2, 2, 1, 4, 1]);
+            assert_eq!(
+                deferred.curve_arrays(node).unwrap().map(|b| b.len()),
+                [16, 8, 4, 16, 4]
+            );
             let ordinal = deferred.ordinal(node).unwrap();
             let restored = deferred.restore(node, &Limits::default()).unwrap().unwrap();
             let source = ordinal - 1;
@@ -1104,6 +1564,44 @@ mod deferred_tests {
         assert_eq!(public.animation_curves().len(), 2);
         assert_eq!(public.element_count(), 3);
         assert_eq!(public.animation_curves()[0].keys.len(), 2);
+    }
+
+    #[test]
+    fn summarized_curves_keep_key_limits_and_ordered_range_semantics() {
+        let input = fixture(false);
+        let limits = crate::Limits {
+            max_animation_keys: 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            crate::load_with_limits(&input, &Default::default(), &limits),
+            Err(crate::Error::LimitExceeded(crate::Limit::AnimationKeys))
+        ));
+        assert_eq!(curve_range([1., -5., 3., 1.]), (-5., 3.));
+        assert_eq!(curve_range([]), (0., 0.));
+        let (lo, hi) = curve_range([0., -0.]);
+        assert_eq!(
+            (lo.to_bits(), hi.to_bits()),
+            ((-0.0f64).to_bits(), (-0.0f64).to_bits())
+        );
+        assert_eq!(curve_range([1., f64::NAN, -2.]), (-2., -2.));
+        // Other array encodings go through the full DOM reader.
+        let mut full = parse(&input, &Limits::default()).unwrap();
+        let k = full
+            .nodes
+            .iter()
+            .rposition(|c| c.name == b"KeyValueFloat")
+            .unwrap();
+        let curve = full.nodes[k].parent.unwrap();
+        assert!(CurveSummary::read(&full, curve, &input).is_some());
+        let index = full.nodes[k].properties.start;
+        if let Property::Array { big_endian, .. } = &mut full.properties[index] {
+            *big_endian = true;
+        }
+        assert_eq!(
+            CurveSummary::read(&full, curve, &input).unwrap().offsets[1],
+            0
+        );
     }
 
     #[test]
@@ -1138,6 +1636,46 @@ mod deferred_tests {
             parse_lean(&corrupt, &Limits::default()),
             Err(Error::BadCompression)
         ));
+    }
+
+    #[test]
+    fn repeated_streams_require_exact_bytes_and_length() {
+        let input = fixture(false);
+        let limits = Limits::default();
+        let data = input.windows(7).rposition(|b| b == b"KeyTime").unwrap() + 7;
+        assert_eq!(input[data], b'l');
+        let size = u32::from_le_bytes(word(&input[data + 9..])) as usize;
+
+        // Same compressed stream but the declared output size changed.
+        let mut shorter = input.clone();
+        shorter[data + 1..data + 5].copy_from_slice(&1u32.to_le_bytes());
+        // Damage a checksum byte while keeping the lookup bucket identical.
+        let mut corrupt = input;
+        corrupt[data + 13 + size - 2] ^= 1;
+        for bad in [shorter, corrupt] {
+            assert!(matches!(parse(&bad, &limits), Err(Error::BadCompression)));
+            assert!(matches!(
+                parse_lean(&bad, &limits),
+                Err(Error::BadCompression)
+            ));
+        }
+    }
+
+    #[test]
+    fn reuse_only_indexes_retained_properties() {
+        let mut index = CurveReuse::default();
+        let pool = vec![vec![2; 8]];
+        let source = b"stream";
+        assert!(index.lookup(b"KeyTime", 5, source, 8, &pool).is_none());
+        index.retained(0, 4, 0);
+        assert!(index.lookup(b"KeyTime", 5, source, 8, &pool).is_none());
+        index.retained(0, 5, 0);
+        assert_eq!(
+            index.lookup(b"KeyTime", 5, source, 8, &pool),
+            Some(pool[0].as_slice())
+        );
+        assert!(index.lookup(b"KeyTime", 5, source, 16, &pool).is_none());
+        assert!(index.lookup(b"KeyTime", 5, b"stTeam", 8, &pool).is_none());
     }
 
     #[test]
@@ -1216,6 +1754,74 @@ mod deferred_tests {
         data.extend_from_slice(&value.to_bits().to_le_bytes());
         record("P", 5, data, vec![])
     }
+    #[test]
+    fn exact_xyz_channels_match_the_restored_property_decoder() {
+        use crate::scene_property::{authored, xyz_properties};
+        let limits = Limits::default();
+        for ordinary in [true, false] {
+            let mut last = property(b"d|Z", 9_223_372_036_854_775_808.0);
+            if !ordinary {
+                // Add a different property flag. This must use the full reader.
+                let flags = last.data.len() - 10;
+                assert_eq!(last.data[flags], b'A');
+                last.data[flags] = b'U';
+            }
+            let input = file(vec![record(
+                "Objects",
+                0,
+                vec![],
+                vec![object(
+                    "AnimationCurveNode",
+                    3,
+                    b"AnimCurveNode::T",
+                    b"AnimCurveNode",
+                    vec![record(
+                        "Properties70",
+                        0,
+                        vec![],
+                        vec![property(b"d|X", -0.0), property(b"d|Y", -2.75), last],
+                    )],
+                )],
+            )]);
+            let (doc, deferred) = parse_lean(&input, &limits).unwrap();
+            let n = doc
+                .nodes
+                .iter()
+                .position(|v| v.name == b"AnimationCurveNode")
+                .unwrap();
+            let restored = deferred.restore(n, &limits).unwrap().unwrap();
+            let full =
+                authored(&restored, restored.object_node(), 3, limits.max_allocation).unwrap();
+            if ordinary {
+                let bits = deferred.xyz(n).unwrap();
+                assert_eq!(bits[0], (-0.0_f64).to_bits());
+                let direct = xyz_properties(bits, 3, limits.max_allocation).unwrap();
+                assert_eq!(direct.as_slice(), full.as_slice());
+                assert!(xyz_properties(bits, 2, limits.max_allocation).is_err());
+                assert!(xyz_properties(bits, 3, 1).is_err());
+            } else {
+                assert!(deferred.xyz(n).is_none());
+                assert_ne!(full[2].flags & 2, 0);
+            }
+            let full =
+                crate::canon_scene::project(&input, &crate::canon_scene::DumpLimits::default())
+                    .unwrap();
+            let public = crate::load(&input, &crate::LoadOptions::default()).unwrap();
+            assert_eq!(
+                public.animation_values()[0].default_value.map(f64::to_bits),
+                full.animation.values[0].default_value.map(f64::to_bits)
+            );
+            let element = public.animation_values()[0].element;
+            for name in XYZ_NAMES {
+                let expected = full.animation.stored_property(element, name).unwrap();
+                assert_eq!(
+                    public.animation.stored_property(element, name).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
     #[test]
     fn compact_value_properties_keep_authored_priority_and_template_fallback() {
         let definitions = record(

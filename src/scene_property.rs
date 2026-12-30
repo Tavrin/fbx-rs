@@ -185,6 +185,8 @@ struct CachedProperty {
     value_real: [f64; 4],
     /// Index in `Document::properties` of the string value, if any.
     value_at: Option<usize>,
+    /// Reuse the first decode's UTF-8 decision on every later read.
+    raw_only: bool,
 }
 
 /// Decoded lists (or the decoding error) by owner node, sorted by owner. All
@@ -278,6 +280,7 @@ impl PropertyCache {
                         value_int: p.value_int,
                         value_real: p.value_real,
                         value_at,
+                        raw_only: p.value_str.is_empty() && !p.value_blob.is_empty(),
                     });
                 }
                 Ok(cached)
@@ -472,6 +475,77 @@ fn simple_string(bytes: &[u8]) -> Result<&[u8], Error> {
         Err(Error::UnsupportedString)
     }
 }
+// These are byte-exact property values. Names, type labels and string
+// suffixes on numeric properties keep their existing identifier checks.
+fn string_value<'a>(s: &'a [u8], ty: &[u8], work: &mut Work) -> Result<&'a [u8], Error> {
+    if !matches!(ty, b"KString" | b"String") {
+        return work.string(s);
+    }
+    work.add(s.len())?;
+    let Ok(text) = std::str::from_utf8(s) else {
+        // Older exporters can write paths in a local code page. Keep the
+        // exact bytes in value_blob without guessing an encoding. A NUL
+        // denotes a structured name, which still needs the checks below.
+        return if s.contains(&0) {
+            Err(Error::UnsupportedString)
+        } else {
+            Ok(b"")
+        };
+    };
+    if let Some((name, suffix)) = text.split_once('\0') {
+        // A qualified FBX object name is Name + NUL SOH + Class. Keep
+        // both parts and the separator, without accepting arbitrary NULs.
+        let class = suffix
+            .strip_prefix('\x01')
+            .ok_or(Error::UnsupportedString)?;
+        if ty != b"KString"
+            || name.is_empty()
+            || class.is_empty()
+            || name.contains('\x01')
+            || class.contains(['\0', '\x01'])
+        {
+            return Err(Error::UnsupportedString);
+        }
+    }
+    Ok(s)
+}
+
+// Only a single binary R field is representable as a borrowed contiguous
+// payload. Reject ambiguous layouts rather than discarding chunks or
+// guessing whether a string holds encoded data.
+fn binary_data<'a>(
+    doc: &'a Document<'_>,
+    index: &PropertyIndex,
+    property: usize,
+    work: &mut Work,
+) -> Result<Option<&'a [u8]>, Error> {
+    let mut payload = None;
+    for (ordinal, child) in index.children(property).enumerate() {
+        work.add(1)?;
+        if payload.is_some() {
+            return Err(Error::UnsupportedBlob);
+        }
+        let node = doc.nodes.get(child).ok_or(Error::InvalidDom)?;
+        if node.name != b"BinaryData" {
+            continue;
+        }
+        if ordinal != 0 || index.children(child).next().is_some() {
+            return Err(Error::UnsupportedBlob);
+        }
+        let values = doc
+            .properties
+            .get(node.properties.clone())
+            .ok_or(Error::InvalidDom)?;
+        work.range(values.len())?;
+        let [Property::Raw(bytes)] = values else {
+            return Err(Error::UnsupportedBlob);
+        };
+        work.add(bytes.len())?;
+        payload = Some(*bytes);
+    }
+    Ok(payload)
+}
+
 fn property_type(s: &[u8]) -> Type {
     match s {
         b"Boolean" | b"bool" | b"Bool" => Type::Boolean,
@@ -530,6 +604,31 @@ fn float_int(v: f64) -> i64 {
     }
 }
 
+/// Mirror the ordinary numeric decoder for the exact layout accepted by
+/// syntax::xyz_bits. Node numbers are local to the restored Objects subtree.
+pub(crate) fn xyz_properties(
+    bits: [u64; 3],
+    max_properties: usize,
+    max_allocation: usize,
+) -> Result<[AuthoredProperty<'static>; 3], Error> {
+    if max_properties < 3 || max_allocation < size_of::<[AuthoredProperty<'_>; 3]>() {
+        return Err(Error::LimitExceeded);
+    }
+    Ok(std::array::from_fn(|i| {
+        let value = f64::from_bits(bits[i]);
+        AuthoredProperty {
+            source_node: 3 + i,
+            name: crate::syntax::XYZ_NAMES[i],
+            kind: Type::Number,
+            flags: 1 | 0x1000000 | 0x100000,
+            value_int: float_int(value),
+            value_real: [value, 0.0, 0.0, 0.0],
+            value_str: b"",
+            value_blob: b"",
+        }
+    }))
+}
+
 const MAX_WORK: usize = 1 << 26;
 #[derive(Default)]
 struct Work {
@@ -561,9 +660,92 @@ impl Work {
 #[cfg(test)]
 thread_local! { static PROPERTY_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+// Pre-6 material fields are direct children, not P records. Normalize the
+// four legacy colours for the regular FBX and PBR map tables. Keep Alpha and
+// Reflectivity as authored numbers without guessing a transmission model.
+fn inline_material<'a>(
+    doc: &'a Document<'a>,
+    index: &PropertyIndex,
+    owner: usize,
+    max_properties: usize,
+    max_allocation: usize,
+) -> Result<Vec<AuthoredProperty<'a>>, Error> {
+    let mut work = Work::default();
+    let mut used = 0;
+    let mut out = Vec::new();
+    for child in index.children(owner) {
+        work.add(1)?;
+        let node = doc.nodes.get(child).ok_or(Error::InvalidDom)?;
+        let (name, kind): (&[u8], Type) = match node.name {
+            b"Ambient" => (b"AmbientColor", Type::Color),
+            b"Diffuse" => (b"DiffuseColor", Type::Color),
+            b"Emissive" => (b"EmissiveColor", Type::Color),
+            b"Specular" => (b"SpecularColor", Type::Color),
+            b"Shininess" | b"Alpha" | b"Reflectivity" => (node.name, Type::Number),
+            b"ShadingModel" => (node.name, Type::String),
+            _ => continue,
+        };
+        // FBX 5 looks up the first child of each kind. There are at most
+        // eight known fields, independent of duplicate or unknown records.
+        if out.iter().any(|p: &AuthoredProperty<'_>| p.name == name) {
+            continue;
+        }
+        if out.len() >= max_properties {
+            return Err(Error::LimitExceeded);
+        }
+        let fields = doc
+            .properties
+            .get(node.properties.clone())
+            .ok_or(Error::InvalidDom)?;
+        work.range(fields.len())?;
+        let mut prop = AuthoredProperty {
+            source_node: child,
+            name,
+            kind,
+            flags: 0,
+            value_int: 0,
+            value_real: [0.; 4],
+            value_str: b"",
+            value_blob: b"",
+        };
+        if kind == Type::String {
+            let [Property::String(value)] = fields else {
+                return Err(Error::UnsupportedValue);
+            };
+            prop.value_str = work.string(value)?;
+            prop.value_blob = value;
+            prop.flags = 0x2000000;
+        } else {
+            let components = if kind == Type::Color { 3 } else { 1 };
+            if fields.len() != components {
+                return Err(Error::UnsupportedValue);
+            }
+            for (i, field) in fields.iter().enumerate() {
+                let (integer, real) = number(field).ok_or(Error::UnsupportedValue)?;
+                if i == 0 {
+                    prop.value_int = integer;
+                }
+                prop.value_real[i] = real;
+            }
+            prop.flags = 0x1000000 | (0x100000 << (components - 1));
+        }
+        crate::allocation::reserve(&mut out, 1, &mut used, max_allocation).map_err(
+            |e| match e {
+                crate::allocation::Error::Limit => Error::LimitExceeded,
+                crate::allocation::Error::Failed => Error::AllocationFailed,
+            },
+        )?;
+        out.push(prop);
+    }
+    out.sort_unstable_by(|a, b| a.name.cmp(b.name));
+    Ok(out)
+}
+
 /// Read the first Properties70 (or Properties60) child of `owner`. The list
 /// sorts by name and retains the last occurrence of each duplicate. This
-/// restricted function rejects non-ASCII strings and nested binary values.
+/// restricted function requires ASCII identifiers. Plain String and KString
+/// values keep their bytes in value_blob, with an empty value_str for
+/// non-UTF-8 input. Binary blobs require a single length-checked field.
 #[cfg(any(test, feature = "parity"))]
 pub fn authored<'a>(
     doc: &'a Document<'a>,
@@ -595,6 +777,14 @@ pub fn authored_indexed<'a>(
         (i, 4)
     } else if let Some(i) = find(b"Properties60") {
         (i, 3)
+    } else if doc.version < 6000
+        && doc.nodes[owner].name == b"Material"
+        && doc.nodes[owner]
+            .parent
+            .and_then(|i| doc.nodes.get(i))
+            .is_some_and(|model| model.name == b"Model" && model.parent.is_none())
+    {
+        return inline_material(doc, index, owner, max_properties, max_allocation);
     } else {
         return Ok(Vec::new());
     };
@@ -625,6 +815,7 @@ pub fn authored_indexed<'a>(
                     crate::allocation::Error::Failed => Error::AllocationFailed,
                 },
             )?;
+            let mut work = Work::default();
             for c in list {
                 let node = doc.nodes.get(c.source_node).ok_or(Error::InvalidDom)?;
                 let name = doc
@@ -647,8 +838,15 @@ pub fn authored_indexed<'a>(
                     flags: c.flags,
                     value_int: c.value_int,
                     value_real: c.value_real,
-                    value_str: value,
-                    value_blob: value,
+                    value_str: if c.raw_only { b"" } else { value },
+                    // A raw blob belongs to a BinaryData child. Its
+                    // declaration stores only the byte count.
+                    value_blob: if c.flags & 0x4000000 != 0 {
+                        binary_data(doc, index, c.source_node, &mut work)?
+                            .ok_or(Error::UnsupportedBlob)?
+                    } else {
+                        value
+                    },
                 });
             }
             return Ok(out);
@@ -672,15 +870,6 @@ fn decode_authored<'a>(
     max_allocation: usize,
 ) -> Result<Vec<AuthoredProperty<'a>>, Error> {
     let mut work = Work::default();
-    // Locate the earliest property with a direct BinaryData child once. Using
-    // its index preserves validation order (and errors before it), without a
-    // document scan per property or any additional allocation. This also works
-    // for caller-constructed DOMs whose sibling subtrees are interleaved.
-    let blob_property = index.children(container).find(|&p| {
-        index
-            .children(p)
-            .any(|c| doc.nodes.get(c).is_some_and(|n| n.name == b"BinaryData"))
-    });
     let mut used = 0;
     let allocation_error = |e| match e {
         crate::allocation::Error::Limit => Error::LimitExceeded,
@@ -750,11 +939,34 @@ fn decode_authored<'a>(
         let mut value_str = &b""[..];
         let mut value_blob = &b""[..];
         if let Some(s) = p.get(str_offset).and_then(string) {
-            value_str = work.string(s)?;
+            value_str = if str_offset == value_offset {
+                string_value(s, type_name, &mut work)?
+            } else {
+                work.string(s)?
+            };
             value_blob = s;
             flags |= 0x2000000;
         }
-        if blob_property == Some(i) {
+        let binary = binary_data(doc, index, i, &mut work)?;
+        if let Some(bytes) = binary {
+            let [_, _, Property::String(_), Property::String(_), Property::I32(size)] = p else {
+                return Err(Error::UnsupportedBlob);
+            };
+            if value_offset != 4
+                || node.name != b"P"
+                || type_name != b"Blob"
+                || usize::try_from(*size) != Ok(bytes.len())
+            {
+                return Err(Error::UnsupportedBlob);
+            }
+            value_blob = bytes;
+            flags |= 0x4000000;
+        } else if value_offset == 4
+            && node.name == b"P"
+            && type_name == b"Blob"
+            && matches!(p.get(value_offset), Some(Property::I32(n)) if *n != 0)
+        {
+            // A nonempty declaration cannot stand in for the payload.
             return Err(Error::UnsupportedBlob);
         }
         out.push(AuthoredProperty {
@@ -871,6 +1083,47 @@ mod hardening_tests {
             properties,
         }
     }
+    #[test]
+    fn cached_text_keeps_raw_paths_and_utf8_views_distinct() {
+        let mut data = b"; FBX 7.4.0 project file\nModel: 1, \"Model::A\", \"Null\" {\n\
+            Properties70: {\nP: \"A\", \"String\", \"\", \"\", \"maps/\xc9toile\"\n\
+            P: \"B\", \"KString\", \"\", \"\", \""
+            .to_vec();
+        data.extend("Étage/정원".as_bytes());
+        data.extend(b"\"\n}\n}\n");
+        let doc = crate::syntax::parse(&data, &crate::syntax::Limits::default()).unwrap();
+        let index = PropertyIndex::build(&doc, 4096).unwrap();
+        for _ in 0..2 {
+            let properties = authored_indexed(&doc, &index, 0, 2, 4096).unwrap();
+            assert!(matches!(index.cache.borrow().owners[0].1, Some(Ok(_))));
+            assert!(properties[0].value_str.is_empty());
+            assert_eq!(properties[0].value_blob, b"maps/\xc9toile");
+            assert_eq!(properties[1].value_str, "Étage/정원".as_bytes());
+            assert_eq!(properties[1].value_blob, properties[1].value_str);
+        }
+    }
+
+    #[test]
+    fn cached_binary_data_still_borrows_the_raw_child() {
+        let payload = [0, 255, 17, 128];
+        let mut doc = shared(1, b"Payload");
+        doc.properties[1] = Property::String(Cow::Borrowed(b"Blob"));
+        doc.properties[4] = Property::I32(4);
+        doc.nodes.push(Node {
+            name: b"BinaryData",
+            parent: Some(2),
+            properties: 5..6,
+        });
+        doc.properties.push(Property::Raw(&payload));
+        let index = PropertyIndex::build(&doc, 4096).unwrap();
+        let first = authored_indexed(&doc, &index, 0, 1, 4096).unwrap();
+        assert!(matches!(index.cache.borrow().owners[0].1, Some(Ok(_))));
+        let second = authored_indexed(&doc, &index, 0, 1, 4096).unwrap();
+        assert_eq!(first, second);
+        assert!(second[0].value_str.is_empty());
+        assert!(std::ptr::eq(second[0].value_blob, payload.as_slice()));
+    }
+
     #[test]
     fn cached_decoding_errors_do_not_allocate_an_output_list() {
         let input = b"; FBX 7.4.0 project file\nModel: 1, \"Model::A\", \"Null\" {\n\

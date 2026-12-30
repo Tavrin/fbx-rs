@@ -539,3 +539,77 @@ fn every_scalar_type_and_byte_payload_round_trips() {
         assert_eq!(doc.properties[0], expected);
     }
 }
+
+#[test]
+fn legacy_document_version_does_not_read_an_adjacent_record() {
+    let options = fbx_rs::LoadOptions::default();
+    let limits = fbx_rs::Limits::default();
+    for (props, expected) in [
+        (vec![], 3000),
+        (vec![vec![b'Y', 0x44, 0x16]], 5700),
+        (vec![vec![b'Y', 0xa8, 0x16]], 5800),
+    ] {
+        let mut bytes = b"Kaydara FBX Binary  \x00\x1a\x00".to_vec();
+        bytes.extend(3000u32.to_le_bytes());
+        let header = rec(
+            b"FBXHeaderExtension",
+            vec![],
+            vec![
+                rec(b"FBXVersion", props, vec![]),
+                rec(b"Other", vec![vec![b'I', 0xa8, 0x16, 0, 0]], vec![]),
+            ],
+        );
+        write_nodes(&mut bytes, 4, &[header]);
+        let syntax = parse(&bytes, &Limits::default());
+        let scene = fbx_rs::load_detailed(&bytes, &options, &limits);
+        if expected == 5800 {
+            assert_eq!(syntax.unwrap().version, expected);
+            assert_eq!(scene.unwrap().settings().version(), expected);
+        } else {
+            assert_eq!(
+                syntax.unwrap_err(),
+                Error::UnsupportedVersion { v: expected }
+            );
+            assert_eq!(
+                scene.unwrap_err(),
+                fbx_rs::Error::UnsupportedVersion { version: expected }
+            );
+            assert_eq!(
+                fbx_rs::load(&bytes, &options).unwrap_err(),
+                fbx_rs::Error::Parse(format!("syntax: UnsupportedVersion {{ v: {expected} }}"))
+            );
+        }
+    }
+}
+
+#[test]
+fn impossible_binary_property_count_is_rejected_before_compact_dom_reservation() {
+    let limits = fbx_rs::Limits {
+        max_allocation: 4096,
+        ..fbx_rs::Limits::default()
+    };
+    let options = fbx_rs::LoadOptions::default();
+    for version in [7400, 7500] {
+        let width = if version >= 7500 { 8 } else { 4 };
+        for be in [false, true] {
+            let mut input = fixture(version, be, &[b'C', 1]);
+            let count = 100_000u64;
+            let at = 27 + width;
+            if be {
+                input[at..at + width].copy_from_slice(&count.to_be_bytes()[8 - width..]);
+            } else {
+                input[at..at + width].copy_from_slice(&count.to_le_bytes()[..width]);
+            }
+            assert_eq!(
+                parse(&input, &Limits::default()).unwrap_err(),
+                Error::InvalidFormat
+            );
+            let error = fbx_rs::load_detailed(&input, &options, &limits).unwrap_err();
+            assert!(matches!(error, fbx_rs::Error::Parse(_)));
+            assert_eq!(
+                fbx_rs::load_with_limits(&input, &options, &limits).unwrap_err(),
+                error
+            );
+        }
+    }
+}

@@ -1113,6 +1113,78 @@ pub fn write_dom<W: Write>(
     em.end()
 }
 
+/// Input for modern curve reconstruction. Binary key values often use
+/// single precision, even though the retained DOM widens them to doubles.
+pub(crate) enum CurveArray<'a> {
+    Borrowed(&'a [u8]),
+    FloatValues(&'a [[u8; 4]]),
+    Projected(crate::api_alloc::Scratch<'a, u8>),
+}
+
+impl CurveArray<'_> {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::FloatValues(values) => values.as_flattened(),
+            Self::Projected(bytes) => bytes,
+        }
+    }
+}
+
+// KeyAttrDataFloat can hold packed weight bits. Match the retained
+// conversion through f64 even for NaN payloads, copying only in that case.
+pub(crate) fn attribute_words<'a>(bytes: &'a [u8], a: &'a Budget) -> Result<CurveArray<'a>, Error> {
+    let floats = bytes.as_chunks::<4>().0;
+    if !floats.iter().any(|c| f32::from_le_bytes(*c).is_nan()) {
+        return Ok(CurveArray::Borrowed(bytes));
+    }
+    let mut out = Vec::new();
+    a.reserve(&mut out, bytes.len())?;
+    for c in floats {
+        let v = f64::from(f32::from_le_bytes(*c));
+        out.extend_from_slice(&crate::numeric::round_f32(v).to_le_bytes());
+    }
+    Ok(CurveArray::Projected(a.scratch(out)?))
+}
+
+/// Borrow only arrays whose retained representation is already known.
+/// Unusual encodings and malformed arrays go through the regular projector.
+pub(crate) fn curve_array<'a>(
+    doc: &'a Document<'_>,
+    i: usize,
+    ascii: bool,
+    a: &'a Budget,
+) -> Result<Option<CurveArray<'a>>, Error> {
+    let node = &doc.nodes[i];
+    if !ascii {
+        if let Some(Property::Array {
+            kind,
+            count,
+            big_endian: false,
+            bytes,
+        }) = doc.properties[node.properties.clone()].first()
+        {
+            let parent = state_of(doc, node.parent);
+            if parent == St::AnimCurve && binary_width(*kind, *count, bytes).is_some() {
+                let target = array_type(parent, node.name, false, doc.version);
+                match (target, *kind) {
+                    (Some(b'd'), b'f') => {
+                        return Ok(Some(CurveArray::FloatValues(bytes.as_chunks::<4>().0)))
+                    }
+                    (Some(b'i'), b'i') | (Some(b'l'), b'l') | (Some(b'd'), b'd') => {
+                        return Ok(Some(CurveArray::Borrowed(bytes)))
+                    }
+                    (Some(b'f'), b'f') => return attribute_words(bytes, a).map(Some),
+                    _ => {}
+                }
+            }
+        }
+    }
+    animation_array(doc, i, ascii, a)?
+        .map(|(_, bytes)| a.scratch(bytes).map(CurveArray::Projected))
+        .transpose()
+}
+
 /// Numeric animation arrays in their retained byte representation.
 pub(crate) fn animation_array(
     doc: &Document<'_>,

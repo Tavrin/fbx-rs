@@ -1,5 +1,46 @@
 # Load performance
 
+For browser results, [run the Chromium benchmark](../examples/browser/README.md#measure-an-import).
+It measures the compiled WebAssembly application, including the input copy.
+
+## Loading animated scenes
+
+The development version accelerates a first call to `load` with a binary
+FBX. The loader records array sizes during parsing. Once scene indexing
+has consumed the file order, the loader reuses that storage to locate
+animation records directly. It also builds the searchable property table
+from ordered keys in a single pass when no template merge is needed.
+
+It checks key counts and work limits before reading curve values. For
+standard little-endian arrays it reads the validated byte ranges directly.
+It also recognizes
+complete numeric `d|X`, `d|Y` and `d|Z` channel defaults, including the
+authored flags. Other layouts keep the general reader, which supports
+partial overrides of template values.
+
+The first occurrence of a compressed stream goes through decompression
+and validation. For repeated key times or key values, the loader checks
+the compressed bytes and expected output length against a retained stream.
+A match can copy the decoded bytes. Each occurrence still counts against
+the allocation and decompression limits. The
+loader can keep up to 8 MiB of inflated curve payloads for reuse, capped
+at one thirty-second of the allocation limit. Those buffers and their
+index count towards the allocation budget. Peak usage and the minimum
+budget needed for a particular file can change. Arrays beyond this
+allowance are decoded again when needed. The buffers last for one load
+and do not change the sidecar format.
+
+To compare first loads, read the input into memory before starting the
+timer, call `load` on each iteration and stop the timer before dropping
+the scene. Report wall time, file size, stacks, curves and keys. Include
+normal generation, axis and unit conversion and triangulation in the
+reference path. Measure `cache::read` separately. For a regression check,
+compare scene sidecars under the same key and sample each stack at its
+start, midpoint and end, including skin matrices and blend weights.
+
+## Earlier measurements on 316 files
+
+The measurements below predate the rig changes and the 0.1.5 fixes.
 The load optimizations preserve the parsed values and public scene evaluation.
 Decoded property lists are cached within a document, and animation defaults
 are shared by template while authored properties retain precedence. The cache
@@ -12,7 +53,7 @@ other tokens retain the general parser. Binary words use fixed-width reads,
 compressed arrays share one resettable decompressor per document, and owned
 collections fill their charged capacity before checking for growth.
 
-## Measurement method
+### Measurement method
 
 The comparison uses 316 fixed, hash-verified inputs. Each instruction sample
 loads every input four times, subtracts the same driver's input-reading floor,
@@ -33,7 +74,7 @@ It classifies user samples by the first recognized stage in the stack, with
 allocator leaves counted separately. These are sampled execution shares, not
 per-function instruction counters. Throttled captures are excluded.
 
-## Results
+### Results
 
 Instructions are billions per complete corpus load:
 
@@ -79,7 +120,7 @@ and animation work shrink substantially in share alongside the measured
 reduction in conversion instructions. Exact per-stage instruction counts are
 not inferred from the IBS shares.
 
-## Qualification
+### Qualification
 
 All final checks exit 0:
 

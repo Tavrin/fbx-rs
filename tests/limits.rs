@@ -86,6 +86,11 @@ fn every_limit_field_rejects_with_its_own_name() {
         load(input, &Limits::default()).expect("accepted at the default limits");
         let mut lowered = Limits::default();
         edit(&mut lowered);
+        assert_eq!(
+            fbx_rs::load_detailed(input, &LoadOptions::default(), &lowered).err(),
+            Some(Error::LimitExceeded(limit)),
+            "detailed loader must name {limit:?}"
+        );
         match load(input, &lowered) {
             Err(Error::LimitExceeded(hit)) => {
                 assert_eq!(hit, limit, "wrong limit named: {limit:?}");
