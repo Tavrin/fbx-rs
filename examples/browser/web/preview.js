@@ -1,7 +1,42 @@
-// Orthographic preview with painter's ordering. Kept separate from import so
-// the worker can be used by a WebGL/WebGPU renderer without this dependency.
+// Orthographic, two-sided preview. Interpolate depth at pixel centers so a
+// long triangle can pass behind another one even when its center is closer.
+function rasterize({xy, color}, scale, width, height, depths, data, line) {
+  const ax = width/2 + xy[0]*scale, ay = height/2 + xy[1]*scale;
+  const bx = width/2 + xy[3]*scale, by = height/2 + xy[4]*scale;
+  const cx = width/2 + xy[6]*scale, cy = height/2 + xy[7]*scale;
+  const area = (bx-ax)*(cy-ay) - (by-ay)*(cx-ax);
+  if (!area) return;
+  const x0 = Math.ceil(Math.min(ax,bx,cx)-.5), x1 = Math.floor(Math.max(ax,bx,cx)-.5);
+  const y0 = Math.ceil(Math.min(ay,by,cy)-.5), y1 = Math.floor(Math.max(ay,by,cy)-.5);
+  const da = (by-cy)/area, db = (cy-ay)/area;
+  // Barycentric edge thresholds give screen-space wire widths.
+  const wa = line*Math.hypot(by-cy,cx-bx)/Math.abs(area);
+  const wb = line*Math.hypot(cy-ay,ax-cx)/Math.abs(area);
+  const wc = line*Math.hypot(ay-by,bx-ax)/Math.abs(area);
+  for (let y=y0; y<=y1; ++y) {
+    let a = da*(x0+.5-cx) + (cx-bx)*(y+.5-cy)/area;
+    let b = db*(x0+.5-cx) + (ax-cx)*(y+.5-cy)/area;
+    for (let x=x0; x<=x1; ++x, a+=da, b+=db) {
+      const c = 1-a-b;
+      if (a < -1e-9 || b < -1e-9 || c < -1e-9) continue;
+      const z = a*xy[2] + b*xy[5] + c*xy[8];
+      const i = y*width+x;
+      if (z <= depths[i]) continue;
+      depths[i] = z;
+      const edge = line && (a<wa || b<wb || c<wc);
+      data[4*i] = edge ? 18 : color[0];
+      data[4*i+1] = edge ? 38 : color[1];
+      data[4*i+2] = edge ? 51 : color[2];
+      data[4*i+3] = 255;
+    }
+  }
+}
+
 export function preview(canvas, wire, reset) {
   const ctx = canvas.getContext("2d");
+  const layer = document.createElement("canvas");
+  const surface = layer.getContext("2d");
+  let depths, image;
   let faces = [], yaw, pitch, drag, frame;
   function refresh() {
     if (!frame) frame = requestAnimationFrame(draw);
@@ -47,37 +82,42 @@ export function preview(canvas, wire, reset) {
     for (let x=0; x<w; x+=26) {
       for (let y=0; y<h; y+=26) ctx.fillRect(x-w/2,y-h/2,1.3,1.3);
     }
-    if (!faces.length) return;
+    if (!faces.length || !w || !h) return;
     const c = Math.cos(yaw), s = Math.sin(yaw), u = Math.cos(pitch), v = Math.sin(pitch);
-    let extent = 0;
+    let extent = 0, coverage = 0;
     for (const f of faces) {
-      f.z = 0;
       for (let i=0; i<9; i+=3) {
         const x = f.p[i], y = f.p[i+1], z = f.p[i+2];
         const d = s*x + c*z;
         const px = c*x - s*z, py = v*d - u*y;
         f.xy[i] = px;
         f.xy[i+1] = py;
-        f.z += d*u + v*y;
+        f.xy[i+2] = d*u + v*y;
         extent = Math.max(extent, Math.abs(px)/(w*.43), Math.abs(py)/(h*.38));
       }
+      const [a,b,,d,e,,g,k] = f.xy;
+      coverage += (Math.max(a,d,g)-Math.min(a,d,g))*(Math.max(b,e,k)-Math.min(b,e,k));
     }
     if (!extent || !Number.isFinite(extent)) return;
-    const lines = wire.ariaPressed === "true";
-    ctx.lineJoin = "round";
-    ctx.lineWidth = lines ? 0.85 : 0.55;
-    faces.sort((a,b) => a.z-b.z);
-    for (const {xy, color} of faces) {
-      ctx.beginPath();
-      ctx.moveTo(xy[0]/extent,xy[1]/extent);
-      ctx.lineTo(xy[3]/extent,xy[4]/extent);
-      ctx.lineTo(xy[6]/extent,xy[7]/extent);
-      ctx.closePath();
-      ctx.fillStyle = color;
-      ctx.strokeStyle = lines ? "#122633c9" : color;
-      ctx.fill();
-      ctx.stroke();
+    // Supersample small views. Limit both scratch space and overdraw for
+    // highly overlapping files, keeping projection and depth in one space.
+    const density = Math.min(2, Math.sqrt(2000000/(w*h)), extent*Math.sqrt(20000000/coverage));
+    const width = Math.max(1, Math.ceil(w*density));
+    const height = Math.max(1, Math.ceil(h*density));
+    if (!image || layer.width !== width || layer.height !== height) {
+      layer.width = width;
+      layer.height = height;
+      depths = new Float64Array(width*height);
+      image = surface.createImageData(width,height);
     }
+    depths.fill(-Infinity);
+    image.data.fill(0);
+    const line = wire.ariaPressed === "true" ? .55*density : 0;
+    for (const f of faces) {
+      rasterize(f,density/extent,width,height,depths,image.data,line);
+    }
+    surface.putImageData(image,0,0);
+    ctx.drawImage(layer,-w/2,-h/2,w,h);
   }
   return points => {
     const lo = [Infinity,Infinity,Infinity], hi = lo.map(x => -x);
@@ -96,7 +136,7 @@ export function preview(canvas, wire, reset) {
       const t = .5 + (p[1]+p[4]+p[7]) / (3*(hi[1]-lo[1] || 1));
       const rgb = t>.76 ? [242,244,235] : t>.58 ? [248,156,87] : t>.44 ? [211,100,54]
         : t>.3 ? [72,143,143] : t>.16 ? [54,123,136] : t>.12 ? [54,159,183] : [61,92,112];
-      const color = `rgb(${rgb.map(n => Math.round(n*(.72+.35*light))).join(",")})`;
+      const color = rgb.map(n => Math.round(n*(.72+.35*light)));
       faces.push({p, color, xy: new Float64Array(9)});
     }
     home();

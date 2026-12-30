@@ -56,12 +56,56 @@ try {
     for (let i=3; i<data.length; i+=4) if (data[i]>200) count++;
     return count;
   });
+  // Check the actual Wasm result against the ASCII source, including winding.
+  // A closed tile viewed from above should never show the base through its top.
+  const geometry = await page.evaluate(async () => {
+    const { makeSample } = await import("./demo.js");
+    const { readScene } = await import("./load.js");
+    const file = makeSample();
+    const text = await file.text();
+    const positions = text.match(/Vertices: [^{]+\{ a: ([^}]+)/)[1].split(",").map(Number);
+    const indices = text.match(/PolygonVertexIndex: [^{]+\{ a: ([^}]+)/)[1].split(",").map(Number);
+    const { points } = await readScene(file);
+    const edges = new Set();
+    let changed = 0;
+    for (let i=0; i<indices.length; ++i) {
+      const a = indices[i] < 0 ? ~indices[i] : indices[i];
+      const next = indices[i%3===2 ? i-2 : i+1];
+      const b = next < 0 ? ~next : next;
+      edges.add(a + "/" + b);
+      for (let j=0; j<3; ++j) {
+        if (points[3*i+j] !== Math.fround(positions[3*a+j])) ++changed;
+      }
+    }
+    const unmatched = [...edges].filter(e => !edges.has(e.split("/").reverse().join("/")));
+    return { coordinates: points.length, changed, edges: edges.size, unmatched: unmatched.length };
+  });
+  assert.deepEqual(geometry, {coordinates: 1532*9, changed: 0, edges: 1532*3, unmatched: 0});
+  console.log("Sample geometry",geometry);
+  const basePixels = () => canvas.evaluate(c => {
+    const { data } = c.getContext("2d").getImageData(0,0,c.width,c.height);
+    let count = 0;
+    // The sample's bottom fan has normal (0,-1,0) and a unique flat color.
+    for (let i=0; i<data.length; i+=4) {
+      if (data[i]===31 && data[i+1]===47 && data[i+2]===57 && data[i+3]===255) ++count;
+    }
+    return count;
+  });
+  assert.equal(await basePixels(), 0, "base visible from above");
   const original = await drawn();
   assert(original > 10000);
   if (values.screenshot) await page.screenshot({path: values.screenshot, fullPage:true});
   await canvas.press("ArrowRight");
   await page.waitForFunction(() => new Promise(ok => requestAnimationFrame(() => ok(true))));
   assert.notEqual(await drawn(), original);
+  assert.equal(await basePixels(), 0, "rotation exposed the underside");
+  await canvas.press("ArrowDown");
+  await canvas.press("ArrowDown");
+  await page.evaluate(() => new Promise(ok => requestAnimationFrame(() => ok(true))));
+  assert.equal(await basePixels(), 0, "base visible at shallow angle");
+  for (let i=0; i<10; i++) await canvas.press("ArrowDown");
+  await page.evaluate(() => new Promise(ok => requestAnimationFrame(() => ok(true))));
+  assert(await basePixels() > 10000, "underside missing when viewed from below");
   await page.click("#wire");
   assert.equal(await page.getAttribute("#wire","aria-pressed"), "true");
   await page.click("#reset");

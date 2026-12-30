@@ -69,7 +69,7 @@ decompression budgets and stops the worker after 60 seconds. Those budgets
 apply to the loader. The browser also holds the file, a JS byte array,
 WebAssembly memory and display data. The preview samples at most 20,000
 triangles from the largest mesh. It uses height colors, local positions and
-a simple depth sort. Overlaps can draw out of order. Pose evaluation is
+a per-pixel depth buffer. Very dense overlaps can reduce preview resolution. Pose evaluation is
 separate from display. Scene counts cover all meshes.
 
 ## Measure an import
