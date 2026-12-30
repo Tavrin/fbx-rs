@@ -633,8 +633,7 @@ impl Mesh {
             |index: u32| -> u32 { topo[topo[index as usize].prev as usize].twin };
         let mut normal_indices = a.filled(n, NO_INDEX)?;
         let mut next_index = 0u32;
-        for vi in 0..self.num_vertices {
-            let original_start = self.vertex_first_index[vi];
+        for &original_start in &self.vertex_first_index[..self.num_vertices] {
             if original_start == NO_INDEX {
                 continue;
             }

@@ -306,11 +306,11 @@ pub(crate) fn index_with<'a>(
         }
     }
     if legacy_shapes > 0 {
-        for i in 0..doc.nodes.len() {
+        for (i, node) in doc.nodes.iter().enumerate() {
             if !is_legacy_shape(i) {
                 continue;
             }
-            let geometry = doc.nodes[i].parent.unwrap_or(usize::MAX);
+            let geometry = node.parent.unwrap_or(usize::MAX);
             // Objects were pushed in DOM order, so `node` is sorted.
             if let Ok(object) = objects.binary_search_by_key(&geometry, |o| o.node) {
                 unsupported.push(Unsupported {
