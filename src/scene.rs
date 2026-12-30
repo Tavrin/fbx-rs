@@ -306,11 +306,11 @@ pub(crate) fn index_with<'a>(
         }
     }
     if legacy_shapes > 0 {
-        for i in 0..doc.nodes.len() {
+        for (i, node) in doc.nodes.iter().enumerate() {
             if !is_legacy_shape(i) {
                 continue;
             }
-            let geometry = doc.nodes[i].parent.unwrap_or(usize::MAX);
+            let geometry = node.parent.unwrap_or(usize::MAX);
             // Objects were pushed in DOM order, so `node` is sorted.
             if let Ok(object) = objects.binary_search_by_key(&geometry, |o| o.node) {
                 unsupported.push(Unsupported {
@@ -407,7 +407,21 @@ pub(crate) fn index_with<'a>(
                 p.get(1).and_then(id).ok_or_else(invalid)?
             };
             let dest_id = if legacy {
-                legacy_id(p.get(2))?
+                match legacy_id(p.get(2)) {
+                    // MotionBuilder 6.x can link a timeline track to an
+                    // implicit editor root. Count the record against the
+                    // input limit, but do not attach it to the scene root.
+                    Err(Error::InvalidDom)
+                        if tag == b"OO"
+                            && p.len() == 3
+                            && p.get(2).and_then(bytes) == Some(b"Timeline::Edit root")
+                            && doc.nodes[objects[resolve(source_id)?].node].name
+                                == b"TimelineXTrack" =>
+                    {
+                        continue;
+                    }
+                    result => result?,
+                }
             } else {
                 p.get(2).and_then(id).ok_or_else(invalid)?
             };

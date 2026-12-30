@@ -525,7 +525,9 @@ fn compact_capacities(
         }
         let name = r.take(name_len)?;
         let prop_end = r.pos.checked_add(bytes).ok_or(Error::Truncated)?;
-        if prop_end > end {
+        // Even a boolean has a one-byte type tag and one data byte.
+        // Validate the count before using it to size the compact DOM.
+        if prop_end > end || count > bytes / 2 {
             return Err(Error::InvalidFormat);
         }
         r.pos = prop_end;
@@ -749,7 +751,7 @@ fn parse_binary_inner<'a>(
             }
         }
         let props_end = r.pos.checked_add(property_bytes).ok_or(Error::Truncated)?;
-        if props_end > end {
+        if props_end > end || count > property_bytes / 2 {
             return Err(Error::InvalidFormat);
         }
         let start = doc.properties.len();
@@ -942,7 +944,10 @@ fn parse_binary_inner<'a>(
                 .iter()
                 .find(|n| n.parent == Some(header) && n.name == b"FBXVersion")
             {
-                let declared = match doc.properties.get(node.properties.start) {
+                // Empty nodes share their start offset with the next
+                // property. Only this record may declare the logical version.
+                let declared = match doc.properties[node.properties.clone()].first() {
+                    Some(Property::I16(v)) => u32::try_from(*v).ok(),
                     Some(Property::I32(v)) => u32::try_from(*v).ok(),
                     Some(Property::I64(v)) => u32::try_from(*v).ok(),
                     _ => None,

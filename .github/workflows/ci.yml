@@ -20,6 +20,7 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked -p fbx-rs --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: tools/check_package.sh
       - run: cargo doc --locked -p fbx-rs --no-deps
         env:
           RUSTDOCFLAGS: -D warnings

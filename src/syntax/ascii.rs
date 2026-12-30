@@ -11,7 +11,9 @@ impl<'a> Cursor<'a> {
         self.input.get(self.pos).copied()
     }
     fn horizontal(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r')) {
+        // A bare CR terminates a record just like LF. Treat CRLF as
+        // whitespace only when advancing to the next record or value.
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
             self.pos += 1;
         }
     }
@@ -23,7 +25,7 @@ impl<'a> Cursor<'a> {
             if self.peek() != Some(b';') {
                 break;
             }
-            while !matches!(self.peek(), None | Some(b'\n')) {
+            while !matches!(self.peek(), None | Some(b'\r' | b'\n')) {
                 self.pos += 1;
             }
         }
@@ -197,7 +199,7 @@ pub(super) fn parse<'a>(input: &'a [u8], limits: &Limits) -> Result<Document<'a>
             continue;
         }
         let start = c.pos;
-        while !matches!(c.peek(), None | Some(b':' | b'\n' | b'{' | b'}')) {
+        while !matches!(c.peek(), None | Some(b':' | b'\r' | b'\n' | b'{' | b'}')) {
             c.pos += 1;
         }
         if c.peek() != Some(b':') {
@@ -228,7 +230,7 @@ pub(super) fn parse<'a>(input: &'a [u8], limits: &Limits) -> Result<Document<'a>
         // `ufbxi_ascii_next_token` skips newlines before the first value,
         // including old `Key:` arrays. An identifier followed by a colon is
         // the next node, so an empty property list must stop before it.
-        if matches!(c.peek(), Some(b'\n' | b';')) {
+        if matches!(c.peek(), Some(b'\r' | b'\n' | b';')) {
             let saved = c.pos;
             c.whitespace();
             let value = c.pos;
@@ -252,13 +254,16 @@ pub(super) fn parse<'a>(input: &'a [u8], limits: &Limits) -> Result<Document<'a>
         loop {
             c.horizontal();
             match c.peek() {
-                None | Some(b'\n' | b';' | b'}') => break,
+                None | Some(b'\r' | b'\n' | b';' | b'}') => break,
                 Some(b'{') => {
                     c.pos += 1;
                     has_child = true;
                     break;
                 }
                 Some(b'*') => {
+                    if doc.properties.len() >= limits.max_properties {
+                        return Err(Error::LimitExceeded { what: "properties" });
+                    }
                     c.pos += 1;
                     let start_count = c.pos;
                     while c.peek().is_some_and(|b| b.is_ascii_digit()) {
@@ -288,21 +293,30 @@ pub(super) fn parse<'a>(input: &'a [u8], limits: &Limits) -> Result<Document<'a>
                     }
                     c.pos += 1;
                     c.whitespace();
-                    if b"a:".starts_with(&input[c.pos..]) {
-                        return Err(Error::Truncated);
-                    }
-                    if !input[c.pos..].starts_with(b"a:") {
+                    if c.peek().ok_or(Error::Truncated)? != b'a' {
                         return Err(Error::InvalidFormat);
                     }
-                    c.pos += 2;
+                    c.pos += 1;
+                    c.horizontal();
+                    if c.peek().ok_or(Error::Truncated)? != b':' {
+                        return Err(Error::InvalidFormat);
+                    }
+                    c.pos += 1;
+                    // Even single-byte values need a comma or final brace.
+                    // If the array cannot fit, still parse without storing
+                    // values. A closing brace means a count mismatch, while
+                    // EOF inside the array means truncation.
+                    let fits = count <= (input.len() - c.pos) / 2;
                     let mut values = Vec::new();
-                    crate::allocation::reserve(
-                        &mut values,
-                        count,
-                        &mut total,
-                        limits.max_allocation,
-                    )
-                    .map_err(allocation_error)?;
+                    if fits {
+                        crate::allocation::reserve(
+                            &mut values,
+                            count,
+                            &mut total,
+                            limits.max_allocation,
+                        )
+                        .map_err(allocation_error)?;
+                    }
                     loop {
                         c.whitespace();
                         if c.peek() == Some(b'}') {
@@ -338,7 +352,9 @@ pub(super) fn parse<'a>(input: &'a [u8], limits: &Limits) -> Result<Document<'a>
                         } else {
                             number(token)?
                         };
-                        values.push(value);
+                        if fits {
+                            values.push(value);
+                        }
                         c.whitespace();
                         if c.peek() == Some(b',') {
                             c.pos += 1;
@@ -350,9 +366,6 @@ pub(super) fn parse<'a>(input: &'a [u8], limits: &Limits) -> Result<Document<'a>
                     }
                     if values.len() != count {
                         return Err(Error::InvalidFormat);
-                    }
-                    if doc.properties.len() >= limits.max_properties {
-                        return Err(Error::LimitExceeded { what: "properties" });
                     }
                     push(
                         &mut doc.properties,
@@ -402,28 +415,28 @@ pub(super) fn parse<'a>(input: &'a [u8], limits: &Limits) -> Result<Document<'a>
             };
             push(&mut doc.properties, prop, &mut total, limits.max_allocation)?;
             c.horizontal();
+            // A comma can only continue this list, even after a comment
+            // or line break. A child block can also start on its own line.
+            let line_break = matches!(c.peek(), Some(b'\r' | b'\n' | b';'));
+            if line_break {
+                c.whitespace();
+            }
             if c.peek() == Some(b',') {
                 c.pos += 1;
                 c.whitespace();
                 continue;
             }
-            if doc.version < 7000 && matches!(c.peek(), Some(b'\n' | b';')) {
-                let saved = c.pos;
-                c.whitespace();
-                if c.peek() == Some(b',') {
-                    c.pos += 1;
-                    c.whitespace();
-                    continue;
-                }
-                c.pos = saved;
+            if line_break && c.peek() != Some(b'{') {
+                break;
             }
-            if !matches!(c.peek(), None | Some(b'\n' | b';' | b'{' | b'}')) {
+            if !matches!(c.peek(), None | Some(b'{' | b'}')) {
                 return Err(Error::InvalidFormat);
             }
         }
         let node_index = doc.nodes.len();
         if magic.is_none()
             && name == b"FBXVersion"
+            && parents.len() == 1
             && parents
                 .last()
                 .and_then(|&i| doc.nodes.get(i))

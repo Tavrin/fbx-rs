@@ -5,6 +5,19 @@ order of every list, as ufbx 0.23.1 loaded with the same import options, with
 the deliberate edge case differences below. This page says how
 that is checked, on which files, with what result, and what is not covered.
 
+## Shared mesh transforms in the development checkout
+
+`tests/shared_geometry.rs` compares a parent and child using the same mesh
+against equivalent nodes with two copies of that mesh. It checks transformed
+positions and the evaluated geometry matrices. This is a separate regression
+from the historical parity corpus.
+
+For an instanced mesh with geometric offsets, ufbx can insert one helper
+node per attachment under its modify-geometry profile. The Rust scene keeps
+the authored nodes with attachment matrices. Include `geometry_to_world`
+when comparing rendered positions. A matching set of positions alone
+does not establish the same hierarchy, node count or animation behavior.
+
 ## How equivalence with ufbx is checked
 
 Both sides write the same canonical text format, `fbx-scene-canon/1`

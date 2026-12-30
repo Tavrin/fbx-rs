@@ -6,13 +6,49 @@ All notable changes to this crate are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-30
+
+### Added
+
+- `load_detailed` reports `Error::UnsupportedVersion { version }` for recognized
+  unsupported input versions. Existing loaders retain their parse errors.
+
+### Changed
+
+- Generate missing normals with one in-place edge sort and a linear pass
+  to restore corner order. This removes the second sort, its temporary
+  storage and a copy of the position indices.
+
 ### Fixed
 
+- Preserve per-instance geometry transforms for shared meshes in the
+  loaded scene and evaluated poses. Child nodes inherit the node transform
+  without the attachment offset.
+- Import inline materials from pre-6.0 models with their local face slots,
+  authored colors, shininess and shader names. Keep `Alpha` and `Reflectivity`
+  accessible through `Material::source_property`.
+- Ignore placeholder vertices on typed legacy models such as MotionBuilder
+  camera switchers. A plain model can still carry an inline mesh.
+- Keep MotionBuilder timeline tracks when their editor root is implicit.
+  The missing editor link is omitted from the scene graph.
+- Load plain `String` and `KString` paths in unknown encodings. Keep
+  non-UTF-8 bytes in `value_blob` and leave `value_str` empty.
+- Read length-checked single-field binary metadata and UTF-8 string values
+  from Revit and MotionBuilder files. Preserve qualified object names.
+- Accept empty legacy normal lists from Blender and keep creator metadata
+  consistent across line endings.
+- Read ASCII records with CR, LF or CRLF line endings, including comments
+  and child blocks on a separate line. Preserve line breaks inside strings.
+- Ignore nested ASCII metadata named `FBXHeaderExtension`. In old binary
+  containers, read the logical version from its own integer field only,
+  including 16-bit integers. Empty fields can no longer borrow a sibling value.
+- Reject impossible binary property counts and truncated ASCII array lengths
+  before reserving their buffers. Check the property limit before ASCII arrays.
 - Sort baked properties in place without allocator scratch, preserving object
   and property order.
 - Propagate allocation and resource-limit refusals from mesh conversion instead
   of returning a scene with an empty mesh. Invalid geometry still loads with
-  conversion warnings, matching ufbx; document this on `load` and `Scene::warnings`.
+  conversion warnings. See `load` and `Scene::warnings`.
 
 ## [0.1.4] - 2026-11-01
 
@@ -185,7 +221,8 @@ All notable changes to this crate are documented here. The format follows
   preserving each weight's association with its vertex.
 - Reject animation-connection cycles, including disconnected cycles and self-links.
 
-[Unreleased]: https://github.com/Tavrin/fbx-rs/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/Tavrin/fbx-rs/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/Tavrin/fbx-rs/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/Tavrin/fbx-rs/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/Tavrin/fbx-rs/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/Tavrin/fbx-rs/compare/v0.1.1...v0.1.2

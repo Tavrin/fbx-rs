@@ -124,6 +124,34 @@ pub(crate) fn elements(
         let Some(n) = elements[owner].node else {
             continue;
         };
+        if doc.version < 6000 && doc.nodes[n].parent.is_none() {
+            // Inline definitions are model-local slots, even if several
+            // slots or owners use the same material name. Keep the child
+            // ordinal for identity and the connection order for indexing.
+            for child in props
+                .children(n)
+                .filter(|&i| doc.nodes[i].name == b"Material")
+            {
+                let Some(Property::String(raw)) = values(doc, child).first() else {
+                    return Err(Error::InvalidData("legacy material name"));
+                };
+                let material = push(
+                    elements,
+                    child,
+                    T::Material,
+                    name(raw),
+                    key(doc, child, &a)?,
+                    &a,
+                    limits.index.max_objects,
+                )?;
+                connect(
+                    conns,
+                    (material, owner, Vec::new()),
+                    &a,
+                    limits.index.max_connections,
+                )?;
+            }
+        }
         let sub = crate::scene::fbx_subtype(string(values(doc, n).get(1)));
         let ty = match sub {
             b"Mesh" => T::Mesh,

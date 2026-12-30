@@ -197,7 +197,7 @@ pub mod scene_surface;
 pub mod scene_transform;
 
 pub use api::{
-    load, load_with_limits, Axis, Camera, ColorSet, CoordinateAxes, Error, Face,
+    load, load_detailed, load_with_limits, Axis, Camera, ColorSet, CoordinateAxes, Error, Face,
     GeometryTransformHandling, InheritModeHandling, Light, LightKind, Limit, Limits, LoadOptions,
     Material, MaterialFeature, MaterialMap, MaterialTexture, Matrix, Mesh, MeshPart, Node, Scene,
     SceneSettings, SourceProperty, SpaceConversion, Texture, TextureLayer, Transform, Unsupported,

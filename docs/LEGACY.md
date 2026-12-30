@@ -1,5 +1,46 @@
 # Legacy FBX construction
 
+## Inspect an older export
+
+Use `scene.settings().version()` for the logical document version.
+For takes without numeric source IDs, pass a binding from
+`scene.animation_layers()[i].bindings` to `scene.evaluate_binding(None, binding, time)`.
+Check `scene.warnings()` and `scene.unsupported()` after conversion.
+
+Version 0.1.5 adds the following compatibility fixes.
+
+- A CR, LF or CRLF can separate records. A comma on the following line
+  continues the current property list. Quoted strings keep their line breaks.
+- Ignore placeholder vertices on typed legacy models such as MotionBuilder
+  camera switchers. A plain model can still carry an inline mesh.
+- An empty `Normals:` list in a legacy Blender export allows normals to be
+  generated. For edge-only geometry check `mesh.faces()` because
+  `mesh.triangles()` can be empty. See [the normal tests](../tests/legacy_normals.rs).
+- MotionBuilder tracks can point to an implicit `Timeline::Edit root`.
+  The importer retains the track and omits that missing editor link.
+  The record still counts towards `max_connections`.
+- To select a reader by version, see the [fallback example](../README.md#version-fallback).
+
+### Inline materials in FBX 5.8
+
+Some 3ds Max exporters put `Material` records directly under a root-level
+`Model`. Since 0.1.5 these definitions populate the node and mesh material
+lists in declaration order. Slots are local to each model, even if names
+repeat. Inline definitions have no numeric source ID.
+
+`MaterialAssignation` selects the mapping. For `ByPolygon`, entry `i` of
+`Materials` selects a zero-based slot for face `i`. `AllSame` uses the first
+entry for every face. Missing or out-of-range entries select slot zero.
+Extra entries beyond the final face are ignored.
+
+The material maps use `AmbientColor`, `DiffuseColor`, `SpecularColor`,
+`EmissiveColor` and `Shininess`. Use `Material::shading_model()` for the
+authored shader name. `Material::source_property` retains `Alpha` and
+`Reflectivity` as scalars for the application to interpret.
+See [the generated slot tests](../tests/inline_materials.rs).
+
+## Construction rules
+
 The source reference is ufbx 0.23.1, hash-pinned in
 [`reference/pins.json`](../reference/pins.json). The implementation preserves
 source DOM nodes and translates the older scene layout into the existing scene

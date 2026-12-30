@@ -11,7 +11,7 @@ use crate::scene_mesh::{self, TriangulationLimits};
 
 pub use crate::scene::UnsupportedKind;
 
-/// Errors returned by [`load`].
+/// Errors returned by [`load`], [`load_with_limits`] and [`load_detailed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -33,6 +33,12 @@ pub enum Error {
     /// The requested [`LoadOptions`] are not implemented yet (only the
     /// default profile is); names the first unsupported option.
     UnsupportedOptions(&'static str),
+    /// [`load_detailed`] recognized an unsupported FBX version. The original
+    /// loaders report this as [`Error::Parse`] for compatibility.
+    UnsupportedVersion {
+        /// Numeric FBX version, for example 7000 for FBX 7.0.
+        version: u32,
+    },
     /// The file is not a supported FBX file (bad syntax, unsupported version
     /// such as versions older than 5.8, or a limit exceeded while parsing).
     Parse(String),
@@ -60,6 +66,7 @@ impl std::fmt::Display for Error {
                 )
             }
             Error::UnsupportedOptions(name) => write!(f, "unsupported load option: {name}"),
+            Error::UnsupportedVersion { version } => write!(f, "unsupported FBX version {version}"),
             Error::Parse(m) => write!(f, "parse error: {m}"),
             Error::Convert(m) => write!(f, "conversion error: {m}"),
         }
@@ -471,6 +478,35 @@ pub fn load_with_limits(
     options: &LoadOptions,
     limits: &Limits,
 ) -> Result<Scene, Error> {
+    load_impl(bytes, options, limits, canon_scene::VersionErrors::Legacy)
+}
+
+/// Like [`load_with_limits`], with a typed diagnostic for unsupported FBX versions.
+///
+/// Only a recognized version outside the supported ranges (5800–6999 and
+/// 7100–7700) triggers [`Error::UnsupportedVersion`]. This does not certify
+/// that the rest of the file is valid. Invalid options and oversized inputs
+/// are rejected before parsing. Successful loads use the same conversion.
+///
+/// ```
+/// use fbx_rs::{load_detailed, Error, Limits, LoadOptions};
+/// let bytes = b"FBXHeaderExtension: { FBXVersion: 7000\n}\n";
+/// let result = load_detailed(bytes, &LoadOptions::default(), &Limits::default());
+/// assert!(matches!(result, Err(Error::UnsupportedVersion { version: 7000 })));
+/// ```
+///
+/// # Errors
+/// See [`Error`]. All other failures are reported as by [`load_with_limits`].
+pub fn load_detailed(bytes: &[u8], options: &LoadOptions, limits: &Limits) -> Result<Scene, Error> {
+    load_impl(bytes, options, limits, canon_scene::VersionErrors::Typed)
+}
+
+fn load_impl(
+    bytes: &[u8],
+    options: &LoadOptions,
+    limits: &Limits,
+    versions: canon_scene::VersionErrors,
+) -> Result<Scene, Error> {
     options.check()?;
     if bytes.len() > limits.max_input_bytes {
         return Err(Error::InputTooLarge {
@@ -480,7 +516,7 @@ pub fn load_with_limits(
     }
     let _allocation_scope = crate::allocation::LoadScope::new(limits.max_allocation);
     let dump = limits.dump_limits();
-    let canon = canon_scene::project_with(bytes, &dump, true)?;
+    let canon = canon_scene::project_with_versions(bytes, &dump, true, versions)?;
     Scene::from_projection(
         canon,
         &dump,
@@ -893,9 +929,10 @@ pub struct SourceProperty {
     pub value_int: i64,
     /// Numeric components.
     pub value_real: [f64; 4],
-    /// Byte-exact string view.
+    /// UTF-8 bytes of a string value. Empty for a plain `String` or
+    /// `KString` stored in an unknown encoding. See `value_blob` for the bytes.
     pub value_str: Vec<u8>,
-    /// Blob view.
+    /// Original bytes of a string or binary value, including non-UTF-8 text.
     pub value_blob: Vec<u8>,
 }
 /// One material texture attachment, including unmapped source properties.

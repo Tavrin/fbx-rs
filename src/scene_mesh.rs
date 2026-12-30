@@ -320,6 +320,37 @@ fn reference(s: &[u8]) -> Option<Reference> {
         _ => None,
     }
 }
+// Use the same rule for reservation and extraction. Legacy Model nodes
+// may carry empty geometry fields even when their type is CameraSwitcher.
+// Only infer a mesh from Vertices for a plain model (see legacy.rs).
+fn is_mesh(doc: &Document<'_>, node: usize) -> Result<bool, Error> {
+    let n = doc.nodes.get(node).ok_or(Error::InvalidDom)?;
+    let fields = doc
+        .properties
+        .get(n.properties.clone())
+        .ok_or(Error::InvalidDom)?;
+    let legacy = doc.version < 7000;
+    if n.name != b"Geometry" && !(legacy && n.name == b"Model") {
+        return Ok(false);
+    }
+    let subtype = fields
+        .get(if legacy { 1 } else { 2 })
+        .and_then(bytes)
+        .map(crate::scene::fbx_subtype);
+    if subtype == Some(b"Mesh") {
+        return Ok(true);
+    }
+    if !legacy || (n.name == b"Model" && !matches!(subtype, None | Some(b"") | Some(b"Model"))) {
+        return Ok(false);
+    }
+    Ok(doc
+        .nodes
+        .iter()
+        .skip(node + 1)
+        .take_while(|child| child.parent.is_some_and(|p| p >= node))
+        .any(|child| child.parent == Some(node) && child.name == b"Vertices"))
+}
+
 /// Extract arrays and layer declarations; validation and triangulation are separate.
 pub fn extract<'a>(
     doc: &'a Document<'a>,
@@ -328,25 +359,7 @@ pub fn extract<'a>(
 ) -> Result<Meshes<'a>, Error> {
     let mut mesh_count = 0usize;
     for obj in &index.objects {
-        let n = doc.nodes.get(obj.node).ok_or(Error::InvalidDom)?;
-        let p = doc
-            .properties
-            .get(n.properties.clone())
-            .ok_or(Error::InvalidDom)?;
-        if (n.name == b"Geometry" || (doc.version < 7000 && n.name == b"Model"))
-            && (p
-                .get(if doc.version < 7000 { 1 } else { 2 })
-                .and_then(bytes)
-                .map(crate::scene::fbx_subtype)
-                == Some(b"Mesh")
-                || (doc.version < 7000
-                    && doc
-                        .nodes
-                        .iter()
-                        .skip(obj.node + 1)
-                        .take_while(|c| c.parent.is_some_and(|p| p >= obj.node))
-                        .any(|c| c.parent == Some(obj.node) && c.name == b"Vertices")))
-        {
+        if is_mesh(doc, obj.node)? {
             mesh_count += 1;
         }
     }
@@ -378,25 +391,7 @@ pub fn extract<'a>(
     crate::scene::reserve(&mut meshes, mesh_count, &mut used, limits.max_allocation)?;
     crate::scene::reserve(&mut layers, layer_count, &mut used, limits.max_allocation)?;
     for (object, obj) in index.objects.iter().enumerate() {
-        let n = &doc.nodes[obj.node];
-        let p = doc
-            .properties
-            .get(n.properties.clone())
-            .ok_or(Error::InvalidDom)?;
-        if (n.name == b"Geometry" || (doc.version < 7000 && n.name == b"Model"))
-            && (p
-                .get(if doc.version < 7000 { 1 } else { 2 })
-                .and_then(bytes)
-                .map(crate::scene::fbx_subtype)
-                == Some(b"Mesh")
-                || (doc.version < 7000
-                    && doc
-                        .nodes
-                        .iter()
-                        .skip(obj.node + 1)
-                        .take_while(|c| c.parent.is_some_and(|p| p >= obj.node))
-                        .any(|c| c.parent == Some(obj.node) && c.name == b"Vertices")))
-        {
+        if is_mesh(doc, obj.node)? {
             meshes.push(Mesh {
                 object,
                 node: obj.node,
@@ -451,6 +446,17 @@ pub fn extract<'a>(
                     // An unrecognised label is not an error: see `reference`.
                     l.reference =
                         reference(first_bytes(doc, i).ok_or(Error::InvalidMesh { node: i })?)
+                }
+                // FBX 6.x can spell an empty normal array as a bare Normals:
+                // leaf on an edge-only mesh. Keep the zero-length list here
+                // just as read_vertex_element does during scene conversion.
+                b"Normals"
+                    if l.kind == LayerKind::Normal
+                        && (6000..7000).contains(&doc.version)
+                        && matches!(doc.properties.get(n.properties.clone()), Some([]))
+                        && doc.nodes.get(i + 1).and_then(|next| next.parent) != Some(i) =>
+                {
+                    l.direct = Some(NumericArray::Scalars(&[]))
                 }
                 b"Normals" | b"Tangents" | b"Binormals" | b"UV" | b"Colors" | b"Materials"
                 | b"Smoothing" => {

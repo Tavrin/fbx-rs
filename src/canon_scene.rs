@@ -656,14 +656,40 @@ pub(crate) fn project_with<'a>(
     limits: &DumpLimits,
     lean: bool,
 ) -> Result<CanonScene<'a>, crate::Error> {
+    project_with_versions(input, limits, lean, VersionErrors::Legacy)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VersionErrors {
+    Legacy,
+    Typed,
+}
+
+pub(crate) fn project_with_versions<'a>(
+    input: &'a [u8],
+    limits: &DumpLimits,
+    lean: bool,
+    versions: VersionErrors,
+) -> Result<CanonScene<'a>, crate::Error> {
     let allocation = crate::api_alloc::Budget::new(limits.max_allocation);
     let (doc, deferred) = if lean {
         syntax::parse_lean(input, &limits.syntax)
     } else {
         syntax::parse(input, &limits.syntax).map(|doc| (doc, syntax::DeferredData::default()))
     }
-    .map_err(syntax_error)?;
+    .map_err(|error| match error {
+        syntax::Error::UnsupportedVersion { v } if versions == VersionErrors::Typed => {
+            crate::Error::UnsupportedVersion { version: v }
+        }
+        other => syntax_error(other),
+    })?;
+    // A legacy binary container can declare a different document version.
     if !syntax::supported_version(doc.version) {
+        if versions == VersionErrors::Typed {
+            return Err(crate::Error::UnsupportedVersion {
+                version: doc.version,
+            });
+        }
         return Err(crate::Error::Parse(allocation.format(format_args!(
             "syntax: UnsupportedVersion {}",
             doc.version
@@ -1995,8 +2021,11 @@ fn project_transforms(
         adjust.try_insert(i, adj, &a)?;
     }
 
-    // `ufbxi_update_node` (geometric properties were reset by
-    // `ufbxi_modify_geometry`, so every node uses the identity defaults).
+    // A single mesh instance bakes its geometric transform into vertices.
+    // Shared vertices cannot take different offsets. Keep each such
+    // transform on the attachment, separate from the local node transform
+    // so children do not inherit it. Static and sampled poses use the same
+    // NodeProps.
     let mut states = NodeStates::new(&scene.elements, &a)?;
     let mut eval_nodes = Vec::new();
     let mut eval_slot = crate::allocation::Temporary::new(a.filled(n, None)?)?;
@@ -2046,7 +2075,7 @@ fn project_transforms(
         } else {
             let use_rs =
                 int(i, b"RotationActive", 1) != 0 && int(i, b"RotationSpaceForLimitOnly", 0) == 0;
-            let p = NodeProps {
+            let mut p = NodeProps {
                 translation: vec3(i, b"Lcl Translation", [0.0; 3]),
                 rotation: euler,
                 scaling: vec3(i, b"Lcl Scaling", [1.0; 3]),
@@ -2058,6 +2087,14 @@ fn project_transforms(
                 scaling_pivot: vec3(i, b"ScalingPivot", [0.0; 3]),
                 ..NodeProps::default()
             };
+            if links.attribs[i].first().is_some_and(|&attr| {
+                let element = &scene.elements[attr];
+                element.ty == ElementType::Mesh && element.instances.len() > 1
+            }) {
+                p.geometric_translation = vec3(i, b"GeometricTranslation", [0.0; 3]);
+                p.geometric_rotation = vec3(i, b"GeometricRotation", [0.0; 3]);
+                p.geometric_scaling = vec3(i, b"GeometricScaling", [1.0; 3]);
+            }
             if let Some(slot) = eval_slot[i] {
                 eval_nodes[slot] = crate::animation::NodeEval {
                     element: i,
@@ -2513,22 +2550,18 @@ fn ascii_blender_comment(input: &[u8]) -> bool {
             return false;
         }
     }
-    // The parser stops on the character after the last digit; the comment
-    // skip then advances once before scanning for the end of the line.
-    pos += 6;
-    while pos < input.len() && byte(pos) != b'\n' && byte(pos) != 0 {
+    // Match the syntax parser's record boundaries. Skipping a bare CR
+    // here silently drops the top-level creator and exporter defaults.
+    pos += 5;
+    while !matches!(byte(pos), b'\n' | b'\r' | 0) {
         pos += 1;
     }
-    pos += 1;
-    if pos >= input.len() || byte(pos) != b';' {
-        return false;
+    match (byte(pos), byte(pos + 1)) {
+        (b'\r', b'\n') => pos += 2,
+        (b'\r' | b'\n', _) => pos += 1,
+        _ => return false,
     }
-    let line = &input[pos + 1..];
-    let end = line
-        .iter()
-        .position(|&b| b == b'\n' || b == 0)
-        .unwrap_or(line.len());
-    line[..end.min(32)].starts_with(b" Created by Blender")
+    input[pos..].starts_with(b"; Created by Blender")
 }
 
 fn project_globals(

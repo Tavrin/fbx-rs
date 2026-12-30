@@ -267,3 +267,67 @@ fn legacy_texture_slots_follow_connections_instead_of_object_order() {
         Some(1)
     );
 }
+
+#[test]
+fn camera_switcher_geometry_placeholder_is_not_a_second_mesh() {
+    let input = r#"; FBX 6.0.0 project file
+Objects: {
+    Model: "Model::Switch", "CameraSwitcher" {
+        Vertices:
+        LayerElementNormal: 0 {
+            Normals:
+        }
+    }
+    Model: "Model::Triangle", "" {
+        Vertices: 0,0,0,1,0,0,0,1,0
+        PolygonVertexIndex: 0,1,-3
+    }
+}
+Connections: {
+    Connect: "OO", "Model::Triangle", "Model::Scene"
+}
+"#;
+    let mut limits = Limits {
+        max_meshes: 1,
+        ..Limits::default()
+    };
+    let options = LoadOptions::default();
+    let scene = load_with_limits(input.as_bytes(), &options, &limits).unwrap();
+    assert_eq!(scene.meshes().len(), 1);
+    assert_eq!(scene.meshes()[0].triangles(), [0, 1, 2]);
+    for (name, mesh) in [("Switch", None), ("Triangle", Some(0))] {
+        let node = scene.nodes().iter().find(|n| n.name() == name).unwrap();
+        assert_eq!(node.mesh(), mesh);
+    }
+    limits.max_meshes = 0;
+    assert!(matches!(
+        load_with_limits(input.as_bytes(), &options, &limits),
+        Err(Error::LimitExceeded(Limit::Meshes))
+    ));
+    let invalid = input.replace("CameraSwitcher", "Mesh");
+    assert!(load(invalid.as_bytes(), &options).is_err());
+}
+
+#[test]
+fn legacy_inline_materials_keep_the_mesh_and_use_declaration_order() {
+    let source = include_str!("fixtures/legacy-root.fbx");
+    let options = LoadOptions::default();
+    let plain = load(source.as_bytes(), &options).unwrap();
+    let input = source.replace(
+        " Vertices:",
+        r#" Material: "Material::Left" { ShadingModel: "phong" }
+ Material: "Material::Right" { ShadingModel: "phong" }
+ Vertices:"#,
+    );
+    let scene = load(input.as_bytes(), &options).unwrap();
+    assert_eq!(scene.meshes()[0].positions(), plain.meshes()[0].positions());
+    assert_eq!(scene.meshes()[0].triangles(), plain.meshes()[0].triangles());
+    assert_eq!(scene.warnings(), plain.warnings());
+    assert_eq!(scene.materials().len(), 2);
+    assert_eq!(scene.materials()[0].name(), "Left");
+    assert_eq!(scene.materials()[1].name(), "Right");
+    assert_eq!(scene.meshes()[0].materials(), [0, 1]);
+    assert_eq!(scene.meshes()[0].face_material(), [0]);
+    let detailed = fbx_rs::load_detailed(input.as_bytes(), &options, &Limits::default()).unwrap();
+    assert_eq!(scene, detailed);
+}
