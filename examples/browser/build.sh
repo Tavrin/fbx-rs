@@ -9,7 +9,8 @@ fi
 cargo build --locked --release --target wasm32-unknown-unknown -p fbx-browser
 target=$(cargo metadata --locked --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 mkdir -p site
-wasm-bindgen --target web --no-typescript --out-dir site "$target/wasm32-unknown-unknown/release/fbx_browser.wasm"
+# Keep the release download small. Leave debug names in the Cargo output.
+wasm-bindgen --target web --no-typescript --remove-name-section --out-dir site "$target/wasm32-unknown-unknown/release/fbx_browser.wasm"
 cp web/* site/
 python3 - <<'PY'
 import gzip, pathlib

@@ -21,7 +21,9 @@ Open [localhost](http://127.0.0.1:8000). Drop a file or select **Open FBX**.
 Drag the preview or focus it and use the arrow keys. This directory has its
 own Cargo workspace and lockfile. The loader's normal dependency tree stays
 the same. Serve the static files over HTTP with `application/wasm` for the
-module. No external asset URLs are fetched.
+module. No external asset URLs are fetched. The build drops the optional
+WASM name section from the served module. For symbolic stack traces, omit
+`--remove-name-section` in `build.sh` and rebuild.
 
 ## Use it in another page
 
