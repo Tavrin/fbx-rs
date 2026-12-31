@@ -1,7 +1,7 @@
 # Fixture provenance
 
 External corpus assets, scene dumps and per-input corpus manifests remain
-outside the repository. `public-manifest.json` admits the self-authored legacy
+outside the repository. `public-manifest.json` admits the self-authored
 regressions below with exact hashes and redistribution decisions. External
 qualification inputs and their licence/source/hash records live in scratch.
 
@@ -37,3 +37,12 @@ URLs are in `public-manifest.json`.
 | `tests/fixtures/legacy-le.fbx` | `fuzz/make_legacy_seeds.py`; compressed arrays and mixed keys, little-endian |
 | `tests/fixtures/legacy-be.fbx` | `fuzz/make_legacy_seeds.py`; compressed arrays and mixed keys, big-endian |
 | `tests/fixtures/legacy-v5-binary.fbx` | `fuzz/make_legacy_seeds.py`; physical 3000/logical 5800 container |
+
+## Authored animation fixtures
+
+Both ASCII scenes are original regression fixtures licensed **MIT OR Apache-2.0**.
+The source is the corresponding file in this repository. Their hashes are
+recorded in `public-manifest.json`.
+
+- [`tests/fixtures/constraint-arm.fbx`](../tests/fixtures/constraint-arm.fbx) — Animated two-segment arm, IK handle and aim constraint.
+- [`tests/fixtures/dq-pivot.fbx`](../tests/fixtures/dq-pivot.fbx) — Rotating pivot, dual-quaternion weights and an unweighted point.

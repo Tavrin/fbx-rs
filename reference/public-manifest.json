@@ -56,6 +56,22 @@
       "source": "Self-authored regression fixture; fuzz/make_legacy_seeds.py",
       "licence": "MIT OR Apache-2.0",
       "redistributable": true
+    },
+    {
+      "path": "tests/fixtures/constraint-arm.fbx",
+      "sha256": "d848078083f594b19506a2a0b37b84aef9255693281cc06fe3cccaeffe7a479d",
+      "source_url": "https://github.com/Tavrin/fbx-rs/blob/main/tests/fixtures/constraint-arm.fbx",
+      "source": "Self-authored regression fixture; tests/fixtures/constraint-arm.fbx",
+      "licence": "MIT OR Apache-2.0",
+      "redistributable": true
+    },
+    {
+      "path": "tests/fixtures/dq-pivot.fbx",
+      "sha256": "32e0b065735d86620352388ca19203293a98fad342e42d41acb25c705a443566",
+      "source_url": "https://github.com/Tavrin/fbx-rs/blob/main/tests/fixtures/dq-pivot.fbx",
+      "source": "Self-authored regression fixture; tests/fixtures/dq-pivot.fbx",
+      "licence": "MIT OR Apache-2.0",
+      "redistributable": true
     }
   ],
   "source_paths": [
@@ -157,6 +173,32 @@
     "fuzz/make_legacy_seeds.py",
     "fuzz/README.md",
     "reference/compare_corpus.py",
-    "reference/test_corpus_comparison.py"
+    "reference/test_corpus_comparison.py",
+    "docs/CONSTRAINTS.md",
+    "docs/SKINNING.md",
+    "examples/browser/web/scene.js",
+    "examples/constraints.rs",
+    "examples/skin_pose.rs",
+    "llms.txt",
+    "reference/pose-compare/.gitignore",
+    "reference/pose-compare/Cargo.lock",
+    "reference/pose-compare/Cargo.toml",
+    "reference/pose-compare/src/main.rs",
+    "src/constraints.rs",
+    "src/constraints/solve.rs",
+    "src/constraints/solve/direction.rs",
+    "src/deform/dual.rs",
+    "src/deform/positions.rs",
+    "tests/authored_metadata.rs",
+    "tests/constraint_direction.rs",
+    "tests/constraint_solver.rs",
+    "tests/constraints.rs",
+    "tests/deformed_positions.rs",
+    "tests/dq_skinning.rs",
+    "tests/inline_materials.rs",
+    "tests/legacy_normals.rs",
+    "tests/shared_geometry.rs",
+    "tests/version_diagnostics.rs",
+    "tools/check_package.sh"
   ]
 }

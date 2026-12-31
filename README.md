@@ -1,16 +1,17 @@
 # fbx-rs
 
 [![Try it in your browser](https://raw.githubusercontent.com/Tavrin/fbx-rs/main/examples/browser/try.svg)](https://tavrin.github.io/fbx-rs/)
-[Download the public offline inspector](https://tavrin.github.io/fbx-rs/FBX-Inspector.zip) · [Build this version](examples/browser/README.md)
+[Download the offline FBX Inspector](https://tavrin.github.io/fbx-rs/FBX-Inspector.zip) · [Build this version](examples/browser/README.md)
 
 Load FBX scenes in pure Rust for a game importer, an asset inspector or an
 animation tool. An owned `Scene` gives you meshes, materials, lights, cameras,
 skins, blend shapes and animation. Use the same loader in native Rust and a browser worker.
-[Build the development Inspector](examples/browser/README.md) to search the
+[Open FBX Inspector](https://tavrin.github.io/fbx-rs/) to search the
 hierarchy, isolate a mesh instance, highlight its material slots and preview
 rigid, skinned and blend-shape animation. Choose **Twist** to compare linear,
-dual-quaternion and blended skinning on one animation. Open the generated `FBX-Inspector.html` directly in a modern
-browser. Files stay local and the Inspector works offline.
+dual-quaternion and blended skinning on one animation. To use it offline,
+extract the ZIP and open `FBX-Inspector.html` in a modern browser.
+Your FBX files stay local.
 
 | Task | Start with |
 |---|---|
@@ -20,34 +21,33 @@ browser. Files stay local and the Inspector works offline.
 | [Handle partial conversions and limits](#warnings-and-limits) | `Scene::warnings`, `Scene::unsupported`, `load_with_limits` |
 | [Read materials and metadata](#materials-and-metadata) | `Material::source_property`, `Scene::evaluate_property` |
 | [Read weights or sample a pose](#reading-skins-and-animation) | `Mesh::skin_deformers`, `Scene::evaluate`, `Scene::deformed_positions`, `Scene::bake_animation` |
-| [Read and sample FBX constraints](docs/CONSTRAINTS.md) | `constraints::read`, `Solver::evaluate` and `Solver::bake` (0.1.6-dev) |
-| [Convert NURBS and patches to triangles](#nurbs-surfaces-patches-and-curves) | `nurbs::surfaces`, `nurbs::patches` and `nurbs::curves` (0.1.6-dev) |
-| [Select a fallback by version](#version-fallback) | `load_detailed` and `Error::UnsupportedVersion` (0.1.5) |
-| [Inspect conversions, cache a scene or build LODs](#development-branch) | `Scene::import_report`, `cache::read`, `Mesh::to_meshopt` (0.1.6-dev) |
+| [Read and sample FBX constraints](docs/CONSTRAINTS.md) | `constraints::read`, `Solver::evaluate` and `Solver::bake` |
+| [Convert NURBS and patches to triangles](#nurbs-surfaces-patches-and-curves) | `nurbs::surfaces`, `nurbs::patches` and `nurbs::curves` |
+| [Select a fallback by version](#version-fallback) | `load_detailed` and `Error::UnsupportedVersion` |
+| [Inspect conversions, cache a scene or build LODs](#import-reports-scene-cache-and-lods) | `Scene::import_report`, `cache::read`, `Mesh::to_meshopt` |
 
 ## Install
 
 ```toml
 [dependencies]
-fbx-rs = "0.1.4"
+fbx-rs = "0.1.5"
 ```
 
-See the [published API](https://docs.rs/fbx-rs/0.1.4/fbx_rs/).
-Examples marked 0.1.5 or 0.1.6-dev use unreleased APIs. To try them, use
-`fbx-rs = { path = "../fbx-rs" }` with this checkout.
+See the [published API](https://docs.rs/fbx-rs/0.1.5/fbx_rs/).
+Rust 1.88 or later is required. The optional `meshoptimizer` feature
+adds vertex welding and per-material triangle lists. Run the examples
+from the [release checkout](https://github.com/Tavrin/fbx-rs/tree/v0.1.5).
 [llms.txt](llms.txt) maps tasks to source files, examples and tests.
 
-## Development branch
-
-The following APIs are available in 0.1.6-dev.
+## Import reports, scene cache and LODs
 
 - Inspect coordinate conversion, generated helpers, mesh issues and texture
   links with `scene.import_report()?`.
 - Cache repeated imports with [`cache::CacheKey::new`](src/cache.rs),
   `scene.write_cache` and `cache::read`. Supply a digest of the source bytes
-  and the same options and limits. The key also includes the crate version.
-  Sidecars from 0.1.4 builds return `ReadError::Miss(MissReason::Key)`.
-  Reload the original FBX and replace the sidecar on a miss.
+  and the same options and limits. The key includes the crate version and
+  import revision. A different key or an older cache format returns
+  `ReadError::Miss(_)`. Reload the original FBX and replace the sidecar.
 - Enable the optional `meshoptimizer` feature for `Mesh::to_meshopt`. It
   validates finite attributes, welds identical corners and groups triangles
   by material slot. Try [the LOD example](examples/meshopt_lod.rs) with
@@ -87,7 +87,7 @@ Each triangle contains three **polygon-corner indices**. For corner `i`,
 `mesh.positions().values()`. To preserve seams, read `mesh.positions().get(i)`
 and `set.uv().get(i)` at the same corner for each set in `mesh.uv_sets()`.
 `mesh.faces()` also includes faces with fewer than three corners. List order
-follows the [crate's ordering rules](https://docs.rs/fbx-rs/0.1.4/fbx_rs/#order-of-the-lists).
+follows the [crate's ordering rules](https://docs.rs/fbx-rs/0.1.5/fbx_rs/#order-of-the-lists).
 
 When a mesh has no authored normals, `load` generates them from the face
 and edge smoothing information. Check `mesh.generated_normals()` for the
@@ -98,7 +98,7 @@ whole operation. A parser-only time leaves those steps out.
 Use `node.geometry_to_world().transform_point(position)` for a point on
 a mesh instance. For a sampled pose, use the corresponding evaluated node’s
 `geometry_to_world` matrix. Use `node_to_world` for the node itself and its
-children. **In 0.1.5** — Two nodes sharing one mesh can now have distinct
+children. Two nodes sharing one mesh can now have distinct
 geometric offsets. The loader keeps those transforms on the attachments,
 so the nodes can share a vertex buffer.
 
@@ -124,7 +124,7 @@ A leading ASCII version comment takes precedence over `FBXHeaderExtension`.
 A legacy binary container numbered 3000 can declare a 5800 document.
 See [legacy FBX](docs/LEGACY.md) for old headers and name-based bindings.
 
-**In 0.1.5** — The ASCII reader handles LF, CRLF and CR record separators.
+The ASCII reader handles LF, CRLF and CR record separators.
 An empty legacy `Normals:` list counts as missing normals. Check
 `mesh.generated_normals()` to identify generated data. The reader also
 retains MotionBuilder timeline tracks with an implicit editor root.
@@ -133,7 +133,7 @@ keep their model-local slots, including unused slots and repeated names.
 
 ## NURBS surfaces, patches and curves
 
-As of 0.1.6-dev, convert FBX control nets to indexed triangles, normals
+Convert FBX control nets to indexed triangles, normals
 and UVs in pure Rust. Try the [OBJ example](examples/nurbs.rs) on a generated
 quarter cylinder, then set the number of segments per knot span on a file.
 
@@ -205,7 +205,7 @@ For untrusted input, use `load_with_limits(&bytes, &options, &limits)`. Set
 oversized input returns `Error::InputTooLarge`. For `Error::LimitExceeded(limit)`,
 `limit.field()` identifies the setting. The defaults accommodate large scenes.
 
-**In 0.1.5** — Mesh conversion propagates allocation and resource refusals
+Mesh conversion propagates allocation and resource refusals
 as errors. Treat these separately from recoverable geometry warnings.
 
 ## Materials and metadata
@@ -227,7 +227,7 @@ and `value_blob` are byte vectors. For a `String` or `KString` property,
 `std::str::from_utf8(&value.value_blob)` distinguishes empty text from an
 unknown encoding.
 
-**In 0.1.5** — Plain string values retain their original bytes in
+Plain string values retain their original bytes in
 `value_blob`. Valid UTF-8 is also available in `value_str`. A path written
 in a legacy code page can load with an empty `value_str`. Decode the raw
 bytes yourself if you know the exporter’s encoding. Property identifiers
@@ -308,8 +308,7 @@ See [bake_dump.rs](examples/bake_dump.rs) for a loop over all stacks.
 ## Version fallback
 
 `load` and `load_with_limits` return `Error::Parse` for unsupported versions.
-Version 0.1.5 adds `load_detailed` with
-the same arguments as `load_with_limits`. Route only
+`load_detailed` takes the same arguments as `load_with_limits`. Route only
 `Error::UnsupportedVersion` to a version fallback. A recognized version
 does not validate the rest of the file. Apply equivalent limits in the
 fallback importer.

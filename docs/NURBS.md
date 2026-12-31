@@ -2,7 +2,7 @@
 
 [Runnable OBJ example](../examples/nurbs.rs) · [Rust tests](../tests/nurbs.rs) · [Source](../src/nurbs.rs)
 
-The `nurbs` module in 0.1.6-dev reads a document from `syntax::parse`. Choose
+The `nurbs` module in 0.1.5 reads a document from `syntax::parse`. Choose
 the readers independently. They preserve file order, source object names
 and the linked model names and IDs in connection order. Model links can
 be empty, for example on a curve used to trim another surface.

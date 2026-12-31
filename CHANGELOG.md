@@ -4,18 +4,17 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.5] - 2026-12-31
 
 ### Added
 
-- Include an import revision in the cache key so older development
-  sidecars cannot return stale blend weights after extrapolation changes.
-- Cache format 2 retains geometric transforms and incomplete binding information for pose sampling. Rebuild older sidecars from the original FBX.
+- `load_detailed` reports `Error::UnsupportedVersion { version }` for recognized
+  unsupported input versions. Existing loaders retain their parse errors.
 - Sample world-space control points with `Scene::deformed_positions` and
   `DeformError`. Apply blend shapes before linear, rigid, dual-quaternion
   or per-point blended skinning. Try the rotating pivot with
-  `cargo run --example skin_pose` or open Twist and Sail in the Inspector.
-
+  `cargo run --example skin_pose` or open Twist and Sail in the
+  [FBX Inspector](https://tavrin.github.io/fbx-rs/).
 - Read constraint targets, weights, axis masks, offsets and animation
   bindings using `constraints::read`. Evaluate supported FBX 7.x constraints
   and bake local transforms at chosen times using `constraints::Solver`.
@@ -25,25 +24,26 @@ All notable changes to this crate are documented here. The format follows
   to sample a pointer tracking the tip of an animated arm.
 - Browse the Inspector hierarchy, select an instance, highlight its material
   slots and scrub rigid animation. The new Turbine sample includes two clips.
-  The offline ZIP contains a standalone HTML file and an optional local launcher.
-
+  The [offline ZIP](https://tavrin.github.io/fbx-rs/FBX-Inspector.zip)
+  contains a standalone HTML file and an optional local launcher.
 - Tessellate untrimmed NURBS and uncapped polynomial patches into indexed
   geometry and sample NURBS curves. The new `nurbs` module reads a syntax
   document independently of scene conversion. Run `cargo run --example nurbs`
   for a generated OBJ. The ordinary loader also reports `Geometry/Patch` in
   `Scene::unsupported`.
-
 - Add a WebAssembly example with a local file picker, mesh preview, worker
   import, animation sampling and Chromium tests. The browser dependencies
   live in a separate example workspace.
 - Add `cache` and `Scene::write_cache` for a versioned, disposable binary
   sidecar (`fbx-rs-scene-cache/2`) of a loaded scene. `cache::read` returns the
-  scene only when the key (format version, crate version, load options, limits
-  and a caller-supplied digest of the source file) matches byte for byte. Any
-  other key is a typed miss, and truncated or malformed bytes are `Corrupt`.
-  Reads are bounded by `Limits::max_allocation`. Writing a read scene back
-  reproduces the sidecar bit for bit. Existing 0.1.4 development sidecars
-  miss on the crate version and must be rebuilt from source.
+  scene only when the key (format version, crate version, import revision,
+  load options, limits and a caller-supplied digest of the source file)
+  matches byte for byte. A mismatched key or an older format returns a
+  typed miss. Rebuild these sidecars from the original FBX. Reads are
+  bounded by `Limits::max_allocation`. Writing a read scene back reproduces
+  the sidecar bit for bit. Format 2 retains geometric transforms and
+  incomplete binding information for pose sampling. The import revision
+  prevents reuse of stale blend weights after extrapolation changes.
 - Add `Scene::import_report()` to inspect the axis and unit conversion applied
   (source and target axes and units, geometry scale, root rotation, mirror
   axis), generated scale helper nodes, baked geometric transforms, per-mesh
@@ -61,13 +61,16 @@ All notable changes to this crate are documented here. The format follows
 
 ### Changed
 
+- Generate missing normals with one in-place edge sort and a linear pass
+  to restore corner order. This removes the second sort, its temporary
+  storage and a copy of the position indices.
 - Speed up first loads of binary rigs. Read standard animation keys
   and XYZ channel defaults without reconstructing temporary objects.
   Reuse a bounded amount of decompressed animation data during a load.
   Identical compressed key arrays can reuse validated bytes. Standard XYZ
   defaults go directly into the animation property table.
   Mesh extraction also reuses the validated object order. The public scene
-  and cache format stay the same.
+  and cache layout are independent of these load optimizations.
 - Lower peak memory of `load` on node-heavy files. Element connections are
   kept in one shared table, element keys are formatted on demand, and the DOM
   and node projections are freed as soon as publication no longer reads them.
@@ -79,27 +82,8 @@ All notable changes to this crate are documented here. The format follows
   decompressor is reused per document.
 - The load optimizations used 23.6% fewer instructions on the fixed corpus
   before the 0.1.5 compatibility changes. See
-  [the performance report](docs/LOAD-PERFORMANCE.md) for stage attribution,
+  [the performance report](https://github.com/Tavrin/fbx-rs/blob/v0.1.5/docs/LOAD-PERFORMANCE.md) for stage attribution,
   reference comparisons and remaining performance limits.
-
-### Fixed
-
-- Extrapolate blend shapes through the base mesh when a channel crosses
-  zero and its targets all lie on one side. This preserves negative
-  shape weights in Maya and Blender animations.
-
-## [0.1.5] - 2026-12-30
-
-### Added
-
-- `load_detailed` reports `Error::UnsupportedVersion { version }` for recognized
-  unsupported input versions. Existing loaders retain their parse errors.
-
-### Changed
-
-- Generate missing normals with one in-place edge sort and a linear pass
-  to restore corner order. This removes the second sort, its temporary
-  storage and a copy of the position indices.
 
 ### Fixed
 
@@ -131,6 +115,9 @@ All notable changes to this crate are documented here. The format follows
 - Propagate allocation and resource-limit refusals from mesh conversion instead
   of returning a scene with an empty mesh. Invalid geometry still loads with
   conversion warnings. See `load` and `Scene::warnings`.
+- Extrapolate blend shapes through the base mesh when a channel crosses
+  zero and its targets all lie on one side. This preserves negative
+  shape weights in Maya and Blender animations.
 
 ## [0.1.4] - 2026-11-01
 
@@ -303,7 +290,6 @@ All notable changes to this crate are documented here. The format follows
   preserving each weight's association with its vertex.
 - Reject animation-connection cycles, including disconnected cycles and self-links.
 
-[Unreleased]: https://github.com/Tavrin/fbx-rs/compare/v0.1.5...HEAD
 [0.1.5]: https://github.com/Tavrin/fbx-rs/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/Tavrin/fbx-rs/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/Tavrin/fbx-rs/compare/v0.1.2...v0.1.3

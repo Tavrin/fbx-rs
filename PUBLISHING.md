@@ -26,7 +26,8 @@ the scope of each verification claim in the release notes.
 Match the version in `Cargo.toml`, the lockfile and `CHANGELOG.md`.
 Use the existing dated heading format `## [X.Y.Z] - YYYY-MM-DD`. Check the
 [CI workflow](.github/workflows/ci.yml) results for the final commit.
-CI runs for pushes to `main`, pull requests and manual dispatches.
+CI runs for pushes to `main` and `release/0.1.5`, pull requests and manual
+dispatches. Only a push to `main` deploys the Inspector to GitHub Pages.
 
 The [release workflow](.github/workflows/release.yml) is manual. The
 maintainer selects the approved tag `vX.Y.Z` as the workflow ref. Pushing

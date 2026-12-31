@@ -5,7 +5,7 @@ It measures the compiled WebAssembly application, including the input copy.
 
 ## Loading animated scenes
 
-The development version accelerates a first call to `load` with a binary
+Version 0.1.5 accelerates the first call to `load` with a binary
 FBX. The loader records array sizes during parsing. Once scene indexing
 has consumed the file order, the loader reuses that storage to locate
 animation records directly. It also builds the searchable property table

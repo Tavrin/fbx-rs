@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "fbx-rs"
-version = "0.1.6-dev"
+version = "0.1.5"
 dependencies = [
  "meshoptimizer-rs",
  "miniz_oxide",

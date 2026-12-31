@@ -5,7 +5,7 @@ order of every list, as ufbx 0.23.1 loaded with the same import options, with
 the deliberate edge case differences below. This page says how
 that is checked, on which files, with what result, and what is not covered.
 
-## Shared mesh transforms in the development checkout
+## Shared mesh transforms in 0.1.5
 
 `tests/shared_geometry.rs` compares a parent and child using the same mesh
 against equivalent nodes with two copies of that mesh. It checks transformed
@@ -899,7 +899,7 @@ and without validation, excluding scene destruction.
 
 ### Scene cache import-report load facts
 
-The unreleased version-1 layout includes an eighteenth section, `BAKE`,
+Cache format 2 retains the eighteenth section, `BAKE`,
 carrying all of `LoadBakes` and `SpaceReport`. Exhaustive struct codecs and
 scene destructuring guard field coverage. The animation section also carries
 shared template property maps and per-element optional template references
