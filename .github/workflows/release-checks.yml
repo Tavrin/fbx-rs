@@ -1,0 +1,59 @@
+name: Release checks
+on:
+  push:
+    branches: [ci/qualification-0.1.5]
+permissions:
+  contents: read
+env:
+  CANDIDATE: "5570ac537f3720576142c5dad96a24f1a2de16fa"
+  CARGO_BUILD_JOBS: "2"
+  RAYON_NUM_THREADS: "2"
+jobs:
+  qualification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 215
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        group:
+          - ascii binary
+          - scene_dom load
+          - cache_read
+    env:
+      TARGETS: ${{ matrix.group }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          git diff --exit-code "$CANDIDATE" HEAD -- . ':!.github/workflows/release-checks.yml' ':!tools/release-checks'
+          mkdir reports seeds
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Prepare the test inputs
+        run: bash tools/release-checks/prepare.sh
+      - name: Build the release checks
+        run: |
+          cargo install --debug cargo-fuzz --version 0.13.2 --locked
+          for target in $TARGETS; do
+            cargo +nightly fuzz build --target-dir "$PWD/test-bin" -s none -a -O --all-features "$target"
+            test -x test-bin/x86_64-unknown-linux-gnu/release/"$target"
+          done
+          git diff --exit-code -- Cargo.lock fuzz/Cargo.lock
+      - name: Check each target against the release rule
+        run: |
+          declare -a workers=()
+          for target in $TARGETS; do
+            bash tools/release-checks/run.sh "$target" &
+            workers+=("$!")
+          done
+          result=0
+          for worker in "${workers[@]}"; do wait "$worker" || result=1; done
+          exit "$result"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ strategy.job-index }}
+          path: reports/
+          if-no-files-found: warn
