@@ -226,6 +226,7 @@ impl Budget {
             release: crate::allocation::Release::new(bytes),
         })
     }
+    #[cfg(test)]
     pub(crate) fn scratch_collect<T>(
         &self,
         iter: impl IntoIterator<Item = T>,

@@ -21,6 +21,7 @@ jobs:
       - run: cargo clippy --locked -p fbx-rs --all-targets -- -D warnings
       - run: cargo clippy --locked -p fbx-rs --all-targets --features meshoptimizer -- -D warnings
       - run: cargo test --locked
+      - run: tools/check_package.sh
       - run: cargo test --locked -p fbx-rs --features meshoptimizer
       - run: cargo doc --locked -p fbx-rs --no-deps
         env:
@@ -58,6 +59,7 @@ jobs:
       - run: npx playwright install --with-deps --only-shell chromium
       - run: node check.mjs
       - run: python3 package.py
+      - run: node check.mjs --offline --repeats 1
       - uses: actions/upload-artifact@v7
         with:
           path: examples/browser/site/FBX-Inspector.zip

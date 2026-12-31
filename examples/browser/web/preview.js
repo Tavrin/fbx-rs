@@ -6,8 +6,11 @@ function rasterize({xy, color}, scale, width, height, depths, data, line) {
   const cx = width/2 + xy[6]*scale, cy = height/2 + xy[7]*scale;
   const area = (bx-ax)*(cy-ay) - (by-ay)*(cx-ax);
   if (!area) return;
-  const x0 = Math.ceil(Math.min(ax,bx,cx)-.5), x1 = Math.floor(Math.max(ax,bx,cx)-.5);
-  const y0 = Math.ceil(Math.min(ay,by,cy)-.5), y1 = Math.floor(Math.max(ay,by,cy)-.5);
+  // An evaluated translation can move the selection outside the first frame.
+  const x0 = Math.max(0, Math.ceil(Math.min(ax,bx,cx)-.5));
+  const x1 = Math.min(width-1, Math.floor(Math.max(ax,bx,cx)-.5));
+  const y0 = Math.max(0, Math.ceil(Math.min(ay,by,cy)-.5));
+  const y1 = Math.min(height-1, Math.floor(Math.max(ay,by,cy)-.5));
   const da = (by-cy)/area, db = (cy-ay)/area;
   // Barycentric edge thresholds give screen-space wire widths.
   const wa = line*Math.hypot(by-cy,cx-bx)/Math.abs(area);
@@ -32,16 +35,22 @@ function rasterize({xy, color}, scale, width, height, depths, data, line) {
   }
 }
 
+// Diagnostic colors identify slots. No material shaders or texture URLs.
+export const palette = [[106,204,205],[255,144,74],[236,224,181],[169,144,231],[219,93,135],[121,204,128]];
+
 export function preview(canvas, wire, reset) {
   const ctx = canvas.getContext("2d");
   const layer = document.createElement("canvas");
   const surface = layer.getContext("2d");
   let depths, image;
-  let faces = [], yaw, pitch, drag, frame;
+  let faces = [], yaw, pitch, drag, frame, source, center, matrix, anchor, radius;
+  let paint, focus;
   function refresh() {
     if (!frame) frame = requestAnimationFrame(draw);
   }
   function home() {
+    anchor = null;
+    radius = 0;
     yaw = 0.53;
     pitch = 0.48;
     refresh();
@@ -85,9 +94,21 @@ export function preview(canvas, wire, reset) {
     if (!faces.length || !w || !h) return;
     const c = Math.cos(yaw), s = Math.sin(yaw), u = Math.cos(pitch), v = Math.sin(pitch);
     let extent = 0, coverage = 0;
+    // Keep a fixed world-space frame across samples. A fresh fit every
+    // tick would hide translations and scale changes.
+    const m = matrix;
+    const origin = m && center.map((_,j) => m[j]*center[0]+m[j+3]*center[1]+m[j+6]*center[2]+m[j+9]);
+    const fit = m && !anchor;
+    if (fit) anchor = origin;
+    const delta = m && origin.map((x,j) => x-anchor[j]);
     for (const f of faces) {
+      f.color = !paint ? f.height : focus<0 || focus===f.slot ? f.tint : [51,69,80];
       for (let i=0; i<9; i+=3) {
-        const x = f.p[i], y = f.p[i+1], z = f.p[i+2];
+        const X = f.p[i], Y = f.p[i+1], Z = f.p[i+2];
+        const x = m ? m[0]*X+m[3]*Y+m[6]*Z+delta[0] : X;
+        const y = m ? m[1]*X+m[4]*Y+m[7]*Z+delta[1] : Y;
+        const z = m ? m[2]*X+m[5]*Y+m[8]*Z+delta[2] : Z;
+        if (fit) radius = Math.max(radius,Math.hypot(x,y,z));
         const d = s*x + c*z;
         const px = c*x - s*z, py = v*d - u*y;
         f.xy[i] = px;
@@ -99,6 +120,7 @@ export function preview(canvas, wire, reset) {
       coverage += (Math.max(a,d,g)-Math.min(a,d,g))*(Math.max(b,e,k)-Math.min(b,e,k));
     }
     if (!extent || !Number.isFinite(extent)) return;
+    if (m && radius) extent = radius / Math.min(w*.43,h*.38);
     // Supersample small views. Limit both scratch space and overdraw for
     // highly overlapping files, keeping projection and depth in one space.
     const density = Math.min(2, Math.sqrt(2000000/(w*h)), extent*Math.sqrt(20000000/coverage));
@@ -119,13 +141,23 @@ export function preview(canvas, wire, reset) {
     surface.putImageData(image,0,0);
     ctx.drawImage(layer,-w/2,-h/2,w,h);
   }
-  return points => {
+  return (points, options = {}) => {
+    paint = options.paint;
+    focus = options.focus;
+    const refit = options.refit || Boolean(matrix) !== Boolean(options.matrix);
+    matrix = options.matrix;
+    if (source===points) {
+      if (refit) home();
+      else refresh();
+      return;
+    }
+    source = points;
     const lo = [Infinity,Infinity,Infinity], hi = lo.map(x => -x);
     points.forEach((v,i) => {
       lo[i%3] = Math.min(lo[i%3],v);
       hi[i%3] = Math.max(hi[i%3],v);
     });
-    const center = lo.map((v,i) => (v+hi[i])/2);
+    center = lo.map((v,i) => (v+hi[i])/2);
     faces = [];
     for (let i=0; i<points.length; i+=9) {
       const p = Array.from(points.subarray(i,i+9), (x,j) => x-center[j%3]);
@@ -136,9 +168,12 @@ export function preview(canvas, wire, reset) {
       const t = .5 + (p[1]+p[4]+p[7]) / (3*(hi[1]-lo[1] || 1));
       const rgb = t>.76 ? [242,244,235] : t>.58 ? [248,156,87] : t>.44 ? [211,100,54]
         : t>.3 ? [72,143,143] : t>.16 ? [54,123,136] : t>.12 ? [54,159,183] : [61,92,112];
-      const color = rgb.map(n => Math.round(n*(.72+.35*light)));
-      faces.push({p, color, xy: new Float64Array(9)});
+      const height = rgb.map(n => Math.round(n*(.72+.35*light)));
+      const slot = options.slots?.[i/9] ?? 0;
+      const tint = palette[slot%palette.length].map(n => Math.round(n*(.84+.16*light)));
+      faces.push({p, slot, height, tint, xy: new Float64Array(9)});
     }
-    home();
+    if (refit || !matrix) home();
+    else refresh();
   };
 }

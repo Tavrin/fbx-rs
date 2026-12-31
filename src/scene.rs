@@ -88,7 +88,7 @@ pub enum UnsupportedKind {
     /// `Pose` (bind and rest poses, converted by the public loader).
     Pose,
     /// `Geometry` of class `NurbsCurve`, `NurbsSurface`, `TrimNurbsSurface`,
-    /// `Boundary` or `Line` (not planned yet).
+    /// `Patch`, `Boundary` or `Line`. Untrimmed NURBS can be read separately.
     CurveOrSurfaceGeometry,
     /// `Deformer` of class `VertexCacheDeformer` or a `Cache` object (not
     /// planned yet).
@@ -179,10 +179,50 @@ pub(crate) fn reserve<T>(
 pub fn index<'a>(doc: &'a Document<'a>, limits: &Limits) -> Result<SceneIndex<'a>, Error> {
     index_with(doc, limits, None)
 }
+fn is_child(doc: &Document<'_>, i: usize, name: &[u8]) -> bool {
+    if doc.version < 6000 && name == b"Objects" {
+        return doc.nodes[i].parent.is_none() && doc.nodes[i].name == b"Model";
+    }
+    doc.nodes[i]
+        .parent
+        .and_then(|p| doc.nodes.get(p))
+        .is_some_and(|p| p.parent.is_none() && p.name == name)
+}
+
+// Object order is shared with the mesh reader. The scene index has already
+// validated the property ranges before either caller consumes this iterator.
+pub(crate) fn object_nodes<'a>(doc: &'a Document<'_>) -> impl Iterator<Item = usize> + Clone + 'a {
+    (0..doc.nodes.len()).filter(move |&i| {
+        is_child(doc, i, b"Objects")
+            && (doc.version >= 7000
+                || (doc.nodes[i].name != b"GlobalSettings"
+                    && (doc.version < 6000 || doc.nodes[i].properties.len() >= 2)))
+    })
+}
+
 pub(crate) fn index_with<'a>(
     doc: &'a Document<'a>,
     limits: &Limits,
     deferred: Option<&'a crate::syntax::DeferredData<'a>>,
+) -> Result<SceneIndex<'a>, Error> {
+    build_index(doc, limits, deferred, false)
+}
+
+// FBX 6.x can spell the driven-node binding as a property-to-object
+// connection. Only normalize that direction for the opt-in constraint
+// reader. Preserve the general loader's original connection semantics.
+pub(crate) fn constraint_index<'a>(
+    doc: &'a Document<'a>,
+    limits: &Limits,
+) -> Result<SceneIndex<'a>, Error> {
+    build_index(doc, limits, None, true)
+}
+
+fn build_index<'a>(
+    doc: &'a Document<'a>,
+    limits: &Limits,
+    deferred: Option<&'a crate::syntax::DeferredData<'a>>,
+    constraint_links: bool,
 ) -> Result<SceneIndex<'a>, Error> {
     for (i, node) in doc.nodes.iter().enumerate() {
         if node.parent.is_some_and(|p| p >= i)
@@ -191,21 +231,14 @@ pub(crate) fn index_with<'a>(
             return Err(Error::InvalidDom);
         }
     }
-    let is_child = |i: usize, name: &[u8]| {
-        if doc.version < 6000 && name == b"Objects" {
-            return doc.nodes[i].parent.is_none() && doc.nodes[i].name == b"Model";
-        }
-        doc.nodes[i]
-            .parent
-            .and_then(|p| doc.nodes.get(p))
-            .is_some_and(|p| p.parent.is_none() && p.name == name)
-    };
     let object_count = (0..doc.nodes.len())
-        .filter(|&i| is_child(i, b"Objects"))
+        .filter(|&i| is_child(doc, i, b"Objects"))
         .count();
     let legacy = doc.version < 7000;
     let connection_count = (0..doc.nodes.len())
-        .filter(|&i| is_child(i, b"Connections") && matches!(doc.nodes[i].name, b"C" | b"Connect"))
+        .filter(|&i| {
+            is_child(doc, i, b"Connections") && matches!(doc.nodes[i].name, b"C" | b"Connect")
+        })
         .count()
         .checked_add(deferred.map_or(0, |d| d.connections.len()))
         .ok_or(Error::LimitExceeded("connections"))?;
@@ -230,7 +263,7 @@ pub(crate) fn index_with<'a>(
         doc.nodes[i].name == b"Shape"
             && doc.nodes[i]
                 .parent
-                .is_some_and(|p| doc.nodes[p].name == b"Geometry" && is_child(p, b"Objects"))
+                .is_some_and(|p| doc.nodes[p].name == b"Geometry" && is_child(doc, p, b"Objects"))
     };
     let legacy_shapes = (0..doc.nodes.len()).filter(|&i| is_legacy_shape(i)).count();
     reserve(
@@ -247,16 +280,8 @@ pub(crate) fn index_with<'a>(
         &mut used,
         limits.max_allocation,
     )?;
-    for i in 0..doc.nodes.len() {
-        if !is_child(i, b"Objects") {
-            continue;
-        }
+    for i in object_nodes(doc) {
         let p = props(doc, i)?;
-        if legacy
-            && (doc.nodes[i].name == b"GlobalSettings" || (p.len() < 2 && doc.version >= 6000))
-        {
-            continue;
-        }
         let object_id = if legacy {
             i64::try_from(i).ok().and_then(|v| v.checked_add(1))
         } else {
@@ -283,7 +308,7 @@ pub(crate) fn index_with<'a>(
             (b"Deformer", Some(b"BlendShapeChannel")) => Some(UnsupportedKind::BlendShapeChannel),
             (b"Geometry", Some(b"Shape")) => Some(UnsupportedKind::ShapeGeometry),
             (b"Geometry", Some(b"NurbsCurve" | b"NurbsSurface" | b"TrimNurbsSurface"))
-            | (b"Geometry", Some(b"Boundary" | b"Line")) => {
+            | (b"Geometry", Some(b"Boundary" | b"Line" | b"Patch")) => {
                 Some(UnsupportedKind::CurveOrSurfaceGeometry)
             }
             (b"Deformer", Some(b"VertexCacheDeformer")) | (b"Cache", _) => {
@@ -355,7 +380,9 @@ pub(crate) fn index_with<'a>(
     };
     colors.resize(objects.len(), 0);
     let mut ordinary = (0..doc.nodes.len())
-        .filter(|&i| is_child(i, b"Connections") && matches!(doc.nodes[i].name, b"C" | b"Connect"))
+        .filter(|&i| {
+            is_child(doc, i, b"Connections") && matches!(doc.nodes[i].name, b"C" | b"Connect")
+        })
         .peekable();
     let compact = deferred.map_or(&[][..], |d| d.connections.as_slice());
     let mut compact = compact.iter().peekable();
@@ -406,17 +433,42 @@ pub(crate) fn index_with<'a>(
             } else {
                 p.get(1).and_then(id).ok_or_else(invalid)?
             };
+            let reverse = constraint_links
+                && tag == b"PO"
+                && doc.nodes[objects[resolve(source_id)?].node].name == b"Constraint";
+            let dest_slot = if reverse { 3 } else { 2 };
             let dest_id = if legacy {
-                legacy_id(p.get(2))?
+                match legacy_id(p.get(dest_slot)) {
+                    // MotionBuilder 6.x can link a timeline track to an
+                    // implicit editor root. Count the record against the
+                    // input limit, but do not attach it to the scene root.
+                    Err(Error::InvalidDom)
+                        if tag == b"OO"
+                            && p.len() == 3
+                            && p.get(dest_slot).and_then(bytes) == Some(b"Timeline::Edit root")
+                            && doc.nodes[objects[resolve(source_id)?].node].name
+                                == b"TimelineXTrack" =>
+                    {
+                        continue;
+                    }
+                    result => result?,
+                }
             } else {
-                p.get(2).and_then(id).ok_or_else(invalid)?
+                p.get(dest_slot).and_then(id).ok_or_else(invalid)?
             };
             let kind = match tag {
                 b"OO" => ConnectionKind::Object,
+                b"PO" if reverse => {
+                    ConnectionKind::Property(p.get(2).and_then(bytes).ok_or_else(invalid)?)
+                }
                 b"OP" => ConnectionKind::Property(p.get(3).and_then(bytes).ok_or_else(invalid)?),
                 _ => return Err(invalid()),
             };
-            (source_id, dest_id, kind)
+            if reverse {
+                (dest_id, source_id, kind)
+            } else {
+                (source_id, dest_id, kind)
+            }
         };
         let source = resolve(source_id)?;
         let destination = if dest_id == 0 {

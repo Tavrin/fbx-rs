@@ -366,3 +366,78 @@ fn pinned_special_number_spellings_and_nan_sign() {
         }
     }
 }
+
+#[test]
+fn comments_end_at_cr_without_rewriting_strings_or_losing_empty_nodes() {
+    let bytes =
+        b"; FBX 7.4.0 project file\rContent:\r; note\rCreator: \"A\rB;C\"\rData: *2 { a :1,0}";
+    let doc = parse(bytes, &Limits::default()).unwrap();
+    assert_eq!(doc.nodes.len(), 3);
+    assert!(doc.nodes[0].properties.is_empty());
+    assert_eq!(
+        doc.properties[0],
+        Property::String(Cow::Borrowed(b"A\rB;C"))
+    );
+    assert_eq!(
+        doc.properties[1],
+        Property::AsciiArray(vec![AsciiValue::I64(1), AsciiValue::I64(0)])
+    );
+}
+
+#[test]
+fn array_counts_are_checked_before_reserving_the_values() {
+    let tiny = Limits {
+        max_allocation: 1024,
+        ..Limits::default()
+    };
+    let bytes = b"; FBX 7.4.0 project file\rData: *1000000 { a: 1,";
+    assert_eq!(parse(bytes, &tiny).unwrap_err(), Error::Truncated);
+    let no_properties = Limits {
+        max_properties: 0,
+        ..tiny
+    };
+    assert_eq!(
+        parse(bytes, &no_properties).unwrap_err(),
+        Error::LimitExceeded { what: "properties" }
+    );
+}
+
+#[test]
+fn underfilled_array_error_depends_on_the_closing_brace() {
+    let limits = Limits {
+        max_allocation: 1024,
+        ..Limits::default()
+    };
+    for count in [2, 1_000_000] {
+        for suffix in ["", "\r", "\n", "\r\n", " ; comment"] {
+            for (end, error) in [("}", Error::InvalidFormat), ("", Error::Truncated)] {
+                let input = format!("; FBX 7.4.0\nData: *{count}{{a:1{end}{suffix}");
+                assert_eq!(
+                    parse(input.as_bytes(), &limits).unwrap_err(),
+                    error,
+                    "{input:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn commas_continue_property_lists_across_line_endings_and_versions() {
+    for version in [5800, 6100, 7100, 7400, 7500, 7700] {
+        for nl in ["\r", "\n", "\r\n"] {
+            let input = format!(
+                "FBXHeaderExtension: {{ FBXVersion: {version} }}{nl}\
+                 Properties70: {{ P: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\"{nl}\
+                 ,1,2 ; another break{nl},3{nl}Next: 4 }}"
+            );
+            let doc = parse(input.as_bytes(), &Limits::default()).unwrap();
+            assert_eq!(doc.version, version);
+            assert_eq!(doc.nodes[3].name, b"P");
+            assert_eq!(doc.nodes[3].properties, 1..8);
+            assert_eq!(doc.nodes[4].name, b"Next");
+            assert_eq!(doc.nodes[4].properties, 8..9);
+            assert_eq!(doc.properties[5..], [1, 2, 3, 4].map(Property::I64));
+        }
+    }
+}

@@ -1,0 +1,59 @@
+; FBX 7.4.0 project file
+Objects: {
+ AnimationStack: 17, "AnimStack::Take", "" {}
+ AnimationLayer: 18, "AnimLayer::L", "" {}
+ AnimationCurveNode: 19, "AnimCurveNode::T", "" {
+  Properties70: { P: "d|Y", "Number", "", "A",400 }
+ }
+ AnimationCurve: 20, "AnimCurve::X", "" {
+  KeyTime: *2 { a: 0,46186158000 }
+  KeyValueFloat: *2 { a: 100,300 }
+  KeyAttrFlags: *1 { a: 4 }
+  KeyAttrDataFloat: *4 { a: 0,0,0,0 }
+  KeyAttrRefCount: *1 { a: 2 }
+ }
+ Model: 8, "Model::Pointer", "Null" {}
+ Model: 80, "Model::Parent", "Null" {
+  Properties70: {
+   P: "Lcl Translation", "Lcl Translation", "", "A",100,200,0
+   P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,90
+   P: "Lcl Scaling", "Lcl Scaling", "", "A",2,2,2
+  }
+ }
+ Model: 11, "Model::Shoulder", "LimbNode" {}
+ Model: 22, "Model::Hinge", "LimbNode" {
+  Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",100,0,0 }
+ }
+ Model: 33, "Model::Tip", "LimbNode" {
+  Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",100,0,0 }
+ }
+ Model: 66, "Model::Handle", "Null" {
+  Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",300,400,0 }
+ }
+ Constraint: 100, "Constraint::Look", "Aim" {
+  Properties70: { P: "WorldUpType", "enum", "", "",0 }
+ }
+ Constraint: 101, "Constraint::Chain", "Single Chain IK" {
+  Properties70: {
+   P: "PoleVectorType", "enum", "", "",0
+   P: "PoleVector", "Vector", "", "A",1,0,0
+  }
+ }
+}
+Connections: {
+ C: "OO",18,17
+ C: "OO",19,18
+ C: "OP",19,66,"Lcl Translation"
+ C: "OP",20,19,"d|X"
+ C: "OO",8,0
+ C: "OO",80,0
+ C: "OO",11,80
+ C: "OO",22,11
+ C: "OO",33,22
+ C: "OO",66,0
+ C: "OP",8,100,"Constrained Object"
+ C: "OP",33,100,"Aim At Object"
+ C: "OP",11,101,"First Joint"
+ C: "OP",33,101,"End Joint"
+ C: "OP",66,101,"Effector"
+}

@@ -1,9 +1,10 @@
 //! Curve reconstruction and property bindings from pinned ufbx 0.23.1 (MIT).
 use crate::animation::*;
 use crate::canon::{s, Obj, V};
+use crate::canon_dom::CurveArray;
 use crate::canon_scene::{CanonScene, DumpLimits, ElementType as T};
 use crate::conversion_budget::{Budget, Path};
-use crate::fallible_map::{Map as BTreeMap, Set as BTreeSet};
+use crate::fallible_map::Map as BTreeMap;
 use crate::scene_property;
 use crate::Error;
 
@@ -93,7 +94,7 @@ impl Reader<'_, '_> {
         name: &[u8],
         width: usize,
         limit: usize,
-    ) -> Result<crate::api_alloc::Scratch<'_, u8>, Error> {
+    ) -> Result<CurveArray<'_>, Error> {
         let c = self
             .child(n, name)
             .ok_or("animation: missing curve array")?;
@@ -134,12 +135,18 @@ impl Reader<'_, '_> {
             }
         }
 
-        let (_, bytes) = crate::canon_dom::animation_array(self.doc, c, self.ascii, self.budget)?
+        let array = crate::canon_dom::curve_array(self.doc, c, self.ascii, self.budget)?
             .ok_or("animation: invalid curve array")?;
-        if bytes.len() > limit || bytes.len() % width != 0 {
+        // Charge the canonical byte width even when f32 values are widened
+        // on demand. The declared count was checked before conversion.
+        let len = match &array {
+            CurveArray::FloatValues(v) => v.len().checked_mul(8),
+            _ => Some(array.bytes().len()),
+        };
+        if len.is_none_or(|len| len > limit || !len.is_multiple_of(width)) {
             return Err("animation: array limit or type".into());
         }
-        self.budget.scratch(bytes)
+        Ok(array)
     }
     fn ext(&self, n: usize, name: &[u8]) -> Result<Extrapolation, Error> {
         use crate::canon_dom::{node_data, NodeData, Scalar};
@@ -218,7 +225,24 @@ impl Reader<'_, '_> {
         let flags = self.array(n, b"KeyAttrFlags", 4, limit)?;
         let attrs = self.array(n, b"KeyAttrDataFloat", 4, limit)?;
         let refs = self.array(n, b"KeyAttrRefCount", 4, limit)?;
-        let count = ticks.len() / 8;
+        self.decode_curve(i, n, limit, max_keys, [ticks, values, flags, attrs, refs])
+    }
+
+    fn decode_curve(
+        &self,
+        i: usize,
+        n: usize,
+        limit: usize,
+        max_keys: usize,
+        [ticks, values, flags, attrs, refs]: [CurveArray<'_>; 5],
+    ) -> Result<AnimationCurve, Error> {
+        // File data can be unaligned. Chunking bytes and reading little-endian
+        // words avoids copying every array into a second typed scratch buffer.
+        let times = ticks.bytes().as_chunks::<8>().0;
+        let flags = flags.bytes().as_chunks::<4>().0;
+        let attrs = attrs.bytes().as_chunks::<4>().0;
+        let refs = refs.bytes().as_chunks::<4>().0;
+        let count = times.len();
         if count > max_keys
             || count
                 .checked_mul(std::mem::size_of::<Keyframe>())
@@ -226,7 +250,12 @@ impl Reader<'_, '_> {
         {
             return Err(crate::Error::LimitExceeded(crate::Limit::AnimationKeys));
         }
-        if values.len() != ticks.len()
+        let doubles = values.bytes().as_chunks::<8>().0;
+        let value_count = match &values {
+            CurveArray::FloatValues(v) => v.len(),
+            _ => doubles.len(),
+        };
+        if value_count != count
             || flags.len() != refs.len()
             || attrs.len()
                 != refs
@@ -236,48 +265,21 @@ impl Reader<'_, '_> {
         {
             return Err("animation: mismatched curve arrays".into());
         }
-        let times = self.budget.scratch_collect(
-            ticks
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|c| i64::from_le_bytes(*c)),
-        )?;
-        if times.windows(2).any(|p| p[0] > p[1]) {
+        if times
+            .windows(2)
+            .any(|p| i64::from_le_bytes(p[0]) > i64::from_le_bytes(p[1]))
+        {
             return Err("animation: unsorted key times".into());
         }
-        let values = self.budget.scratch_collect(
-            values
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|c| f64::from_le_bytes(*c)),
-        )?;
-        if values.iter().any(|v| !v.is_finite()) {
+        let value_at = |k: usize| match &values {
+            CurveArray::FloatValues(v) => f64::from(f32::from_le_bytes(v[k])),
+            _ => f64::from_le_bytes(doubles[k]),
+        };
+        if (0..count).any(|k| !value_at(k).is_finite()) {
             return Err("animation: nonfinite key value".into());
         }
-        let flags = self.budget.scratch_collect(
-            flags
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| u32::from_le_bytes(*c)),
-        )?;
-        let attrs = self.budget.scratch_collect(
-            attrs
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c)),
-        )?;
-        let refs = self.budget.scratch_collect(
-            refs.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| i32::from_le_bytes(*c)),
-        )?;
         let mut total = 0usize;
-        for &r in refs.iter() {
+        for r in refs.iter().copied().map(i32::from_le_bytes) {
             if r <= 0 {
                 return Err("animation: invalid attribute repetition".into());
             }
@@ -296,13 +298,17 @@ impl Reader<'_, '_> {
         let (mut sl, mut wl) = (0.0f32, 0.333333f32);
         let mut prev = 0.0;
         let mut run = 0;
-        let mut left = refs.first().copied().unwrap_or(0);
+        let mut left = refs.first().copied().map_or(0, i32::from_le_bytes);
         for k in 0..count {
-            let time = times[k] as f64 / KTIME;
-            let next = times.get(k + 1).map_or(time, |&t| t as f64 / KTIME);
-            let value = values[k];
-            let f = flags[run];
-            let a = &attrs[run * 4..run * 4 + 4];
+            let ticks = i64::from_le_bytes(times[k]);
+            let time = ticks as f64 / KTIME;
+            let next = times
+                .get(k + 1)
+                .map_or(time, |&t| i64::from_le_bytes(t) as f64 / KTIME);
+            let value = value_at(k);
+            let f = u32::from_le_bytes(flags[run]);
+            let a =
+                [attrs[run * 4], attrs[run * 4 + 1], attrs[run * 4 + 2]].map(f32::from_le_bytes);
             let (mut sr, mut wr, mut nsl, mut nwl) = (a[0], 0.333333f32, a[1], 0.333333f32);
             if f & 0x1000000 != 0 {
                 wr = (a[2].to_bits() & 0xffff) as f32 * 0.0001f32;
@@ -325,12 +331,12 @@ impl Reader<'_, '_> {
                 interpolation = Interpolation::Cubic;
                 if f & 0x200 != 0 {
                     let ls = if k > 0 && time > prev {
-                        (value - values[k - 1]) / (time - prev)
+                        (value - value_at(k - 1)) / (time - prev)
                     } else {
                         0.0
                     };
                     let rs = if k + 1 < count && next > time {
-                        (values[k + 1] - value) / (next - time)
+                        (value_at(k + 1) - value) / (next - time)
                     } else {
                         0.0
                     };
@@ -351,7 +357,7 @@ impl Reader<'_, '_> {
                 } else if f & 0x400 == 0 {
                     if k > 0 && k + 1 < count && time > prev && next > time {
                         let ts = [prev, time, next];
-                        let vs = [values[k - 1], value, values[k + 1]];
+                        let vs = [value_at(k - 1), value, value_at(k + 1)];
                         let ws = [wl, wr];
                         if (sl + sr).abs() <= 0.0001f32 {
                             sr = auto_tangent(ts, vs, ws, sr, f);
@@ -361,10 +367,10 @@ impl Reader<'_, '_> {
                             sr = auto_tangent(ts, vs, ws, sr, f);
                         }
                     } else if k > 0 && time > prev {
-                        sr = auto_edge(prev, time, values[k - 1], value, -sl, f);
+                        sr = auto_edge(prev, time, value_at(k - 1), value, -sl, f);
                         sl = sr;
                     } else if k + 1 < count && next > time {
-                        sr = auto_edge(time, next, value, values[k + 1], sr, f);
+                        sr = auto_edge(time, next, value, value_at(k + 1), sr, f);
                         sl = sr;
                     } else {
                         sr = 0.0;
@@ -376,7 +382,7 @@ impl Reader<'_, '_> {
                 wr = 0.333333;
                 nwl = 0.333333;
                 sr = if next > time {
-                    crate::numeric::round_f32((values[k + 1] - value) / (next - time))
+                    crate::numeric::round_f32((value_at(k + 1) - value) / (next - time))
                 } else {
                     0.0
                 };
@@ -393,7 +399,7 @@ impl Reader<'_, '_> {
                 0.0
             };
             let key = Keyframe {
-                ticks: times[k],
+                ticks,
                 time,
                 value,
                 interpolation,
@@ -419,7 +425,7 @@ impl Reader<'_, '_> {
             left -= 1;
             if left == 0 {
                 run += 1;
-                left = refs.get(run).copied().unwrap_or(0);
+                left = refs.get(run).copied().map_or(0, i32::from_le_bytes);
             }
         }
         Ok(AnimationCurve {
@@ -657,6 +663,27 @@ fn binding_obj(b: &AnimationBinding, a: &Animation) -> Obj {
 }
 // Validate and charge every source array before either helper detection or key
 // reconstruction can decode it. Repeated connections never repeat decoding.
+fn check_curve_counts(
+    counts: [usize; 5],
+    limits: &DumpLimits,
+    budget: &Budget,
+) -> Result<(), Error> {
+    if counts[0] > limits.max_keys {
+        return Err(crate::Error::LimitExceeded(crate::Limit::AnimationKeys));
+    }
+    if counts[0] != counts[1]
+        || counts[2] != counts[4]
+        || counts[4].checked_mul(4) != Some(counts[3])
+    {
+        return Err("animation: mismatched curve arrays".into());
+    }
+    budget.charge(counts[0], std::mem::size_of::<Keyframe>() * 2)?;
+    for count in counts {
+        budget.charge(count, 128)?;
+    }
+    Ok(())
+}
+
 fn preflight_curves(
     doc: &crate::syntax::Document<'_>,
     elements: &[crate::canon_scene::Element],
@@ -670,6 +697,11 @@ fn preflight_curves(
             continue;
         }
         let n = e.node.ok_or("animation: curve source")?;
+        if let Some(summary) = deferred.curve_summary(n) {
+            budget.work(summary.children as usize)?;
+            check_curve_counts(summary.counts.map(|n| n as usize), limits, budget)?;
+            continue;
+        }
         let restored = deferred
             .restore(n, &limits.syntax)
             .map_err(crate::canon_scene::syntax_error)?;
@@ -712,19 +744,7 @@ fn preflight_curves(
             let node = node.ok_or("animation: missing curve array")?;
             counts[i] = crate::canon_dom::data_len(doc, node)?;
         }
-        if counts[0] > limits.max_keys {
-            return Err(crate::Error::LimitExceeded(crate::Limit::AnimationKeys));
-        }
-        if counts[0] != counts[1]
-            || counts[2] != counts[4]
-            || counts[4].checked_mul(4) != Some(counts[3])
-        {
-            return Err("animation: mismatched curve arrays".into());
-        }
-        budget.charge(counts[0], std::mem::size_of::<Keyframe>() * 2)?;
-        for count in counts {
-            budget.charge(count, 128)?;
-        }
+        check_curve_counts(counts, limits, budget)?;
         for c in arrays.into_iter().flatten() {
             for p in &doc.properties[doc.nodes[c].properties.clone()] {
                 if let crate::syntax::Property::String(v) = p {
@@ -747,12 +767,13 @@ fn validate_cycles(
         )
     };
     let mut color = crate::allocation::Temporary::new(budget.filled(elements.len(), 0u8)?)?;
+    let mut stack = Vec::new();
     for start in 0..elements.len() {
         if !anim(start) || color[start] != 0 {
             continue;
         }
         color[start] = 1;
-        let mut stack = budget.collect([(start, 0)])?;
+        budget.push(&mut stack, (start, 0))?;
         while let Some((i, next)) = stack.last_mut() {
             let Some((k, _)) = conns.src(*i).get(*next) else {
                 color[*i] = 2;
@@ -772,8 +793,8 @@ fn validate_cycles(
                 budget.push(&mut stack, (k, 0))?;
             }
         }
-        drop(crate::allocation::Temporary::new(stack)?);
     }
+    drop(crate::allocation::Temporary::new(stack)?);
     Ok(())
 }
 /// Element-indexed helper and owner membership, built once per projection.
@@ -887,11 +908,20 @@ pub(crate) fn project(scn: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(
     budget.charge(scn.doc.nodes.len(), 64)?;
     budget.charge(scn.elements.len(), 1024)?;
     budget.work(scn.doc.nodes.len() + scn.elements.len())?;
+    // Standard XYZ channels need no intermediate maps unless another
+    // channel animates their properties (which mutates flags below).
+    let mut compact_xyz = scn.lean;
     for i in 0..scn.elements.len() {
         let conns = scn.conns.src(i);
         budget.charge(conns.len(), 128)?;
-        for (_, prop) in conns {
+        for (dst, prop) in conns {
             budget.charge(prop.len(), 8)?;
+            if !prop.is_empty()
+                && scn.elements[i].ty == T::AnimValue
+                && scn.elements[dst].ty == T::AnimValue
+            {
+                compact_xyz = false;
+            }
         }
     }
     let children = &scn.props;
@@ -920,11 +950,13 @@ pub(crate) fn project(scn: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(
     };
     let (helper_for, owner_for) = helper_index(scn.elements.len(), &scn.scale_helpers, &budget)?;
     // Animation lists follow ufbx's creation order, not the canonical order.
-    let mut by_creation = budget.collect(0..scn.elements.len())?;
+    // Creation ranks are a permutation for both legacy and modern files.
+    // Invert it directly, keeping the conservative work charge.
+    let mut by_creation = budget.filled(scn.elements.len(), 0)?;
     budget.sort_work(by_creation.len())?;
-    budget.stable_sort(&mut by_creation, |&x, &y| {
-        scn.created(x).cmp(&scn.created(y))
-    })?;
+    for (i, &rank) in a.creation.iter().enumerate() {
+        by_creation[rank] = i;
+    }
     let by_creation = crate::allocation::Temporary::new(by_creation)?;
     let r = Reader {
         doc: &scn.doc,
@@ -944,13 +976,49 @@ pub(crate) fn project(scn: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(
     )?;
     let channel_index: BTreeMap<_, _> =
         BTreeMap::try_from_iter(scn.deformers.channels.iter().map(|(k, c)| (*k, c)), alloc)?;
+    let compact_bits = |i: usize| {
+        let e = &scn.elements[i];
+        if compact_xyz && e.ty == T::AnimValue {
+            e.node.and_then(|n| scn.deferred.xyz(n))
+        } else {
+            None
+        }
+    };
+    let mut xyz_count = 0usize;
+    let mut empty_curve_template = false;
     for &i in &by_creation {
         let e = &scn.elements[i];
         let Some(n) = e.node else {
             continue;
         };
-        if scn.doc.nodes[n].name != b"Shape" {
-            let restored = if e.ty == T::AnimValue {
+        // A summarized curve has no authored property container. Once the
+        // normal reader has checked the empty subtype and found no defaults,
+        // other such curves in this document have no layers to publish.
+        let node = &scn.doc.nodes[n];
+        let plain_curve = e.ty == T::AnimCurve
+            && node.name == b"AnimationCurve"
+            && scn.deferred.curve_summary(n).is_some()
+            && matches!(scn.doc.properties[node.properties.clone()].get(2),
+                Some(crate::syntax::Property::String(s)) if s.is_empty())
+            && owner_for[i].is_none()
+            && helper_for[i].is_none();
+        if node.name != b"Shape" && !(plain_curve && empty_curve_template) {
+            let xyz = if e.ty == T::AnimValue {
+                scn.deferred
+                    .xyz(n)
+                    .map(|bits| {
+                        scene_property::xyz_properties(
+                            bits,
+                            limits.max_properties,
+                            limits.max_allocation,
+                        )
+                    })
+                    .transpose()
+                    .map_err(crate::api::property_error)?
+            } else {
+                None
+            };
+            let restored = if e.ty == T::AnimValue && xyz.is_none() {
                 scn.deferred
                     .restore(n, &limits.syntax)
                     .map_err(crate::canon_scene::syntax_error)?
@@ -981,15 +1049,23 @@ pub(crate) fn project(scn: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(
                 )
                 .map_err(crate::api::property_error)?;
             }
-            for p in &layers.authored {
-                authored.ensure(i, alloc)?.try_insert(
-                    alloc.bytes(p.name)?,
-                    property(p, alloc)?,
-                    alloc,
-                )?;
+            let direct = xyz
+                .as_ref()
+                .map_or(layers.authored.as_slice(), |p| p.as_slice());
+            if compact_xyz && xyz.is_some() {
+                xyz_count = xyz_count
+                    .checked_add(3)
+                    .ok_or(Error::LimitExceeded(crate::Limit::Allocation))?;
+            } else if !direct.is_empty() {
+                let map = authored.ensure(i, alloc)?;
+                for p in direct {
+                    map.try_insert(alloc.bytes(p.name)?, property(p, alloc)?, alloc)?;
+                }
             }
             if let Some(list) = &layers.defaults {
                 defaults.set(&scn.doc, i, list, alloc)?;
+            } else if plain_curve && layers.authored.is_empty() {
+                empty_curve_template = true;
             }
             scene_property::release_layers(layers)?;
         }
@@ -1020,7 +1096,7 @@ pub(crate) fn project(scn: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(
                     })
                     .transpose()?
                     .flatten()
-                    .unwrap_or(100.0)
+                    .unwrap_or(weight * 100.0)
             } else {
                 weight * 100.0
             };
@@ -1042,6 +1118,41 @@ pub(crate) fn project(scn: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(
             )?;
         }
         if e.ty == T::AnimCurve {
+            // The common little-endian layout needs no restored DOM. Check
+            // the same work and widened byte counts as Reader::array before
+            // inspecting any values. The general reader handles other layouts.
+            if let Some([ticks, values, flags, attrs, refs]) = scn.deferred.curve_arrays(n) {
+                let cap = limits.max_allocation;
+                for (bytes, source, canonical) in [
+                    (ticks, 8, 8),
+                    (values, 4, 8),
+                    (flags, 4, 4),
+                    (attrs, 4, 4),
+                    (refs, 4, 4),
+                ] {
+                    let count = bytes.len() / source;
+                    alloc.work(count)?;
+                    if count > cap / canonical {
+                        return Err(crate::Error::LimitExceeded(crate::Limit::Allocation));
+                    }
+                }
+                let attrs = crate::canon_dom::attribute_words(attrs, alloc)?;
+                let curve = r.decode_curve(
+                    i,
+                    n,
+                    cap,
+                    limits.max_keys,
+                    [
+                        CurveArray::Borrowed(ticks),
+                        CurveArray::FloatValues(values.as_chunks::<4>().0),
+                        CurveArray::Borrowed(flags),
+                        attrs,
+                        CurveArray::Borrowed(refs),
+                    ],
+                )?;
+                alloc.push(&mut a.curves, curve)?;
+                continue;
+            }
             let restored = scn
                 .deferred
                 .restore(n, &limits.syntax)
@@ -1076,24 +1187,33 @@ pub(crate) fn project(scn: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(
         if e.ty != T::AnimValue {
             continue;
         }
-        let get = |name: &[u8]| authored[i].get(name).or_else(|| defaults[i].get(name));
+        let xyz = compact_bits(i).map(|bits| bits.map(f64::from_bits));
+        let direct = xyz.is_none().then(|| &authored[i]);
+        let get = |name: &[u8]| {
+            direct
+                .and_then(|map| map.get(name))
+                .or_else(|| defaults[i].get(name))
+                .map(|p| p.components[0])
+        };
         let mut v = AnimationValue {
             element: i,
             source_id: e.source_id.unwrap_or(0),
             default_value: [0.0; 3],
             curves: [None; 3],
         };
-        for (c, (plain, prefixed)) in [
-            (b"X".as_slice(), b"d|X".as_slice()),
-            (b"Y", b"d|Y"),
-            (b"Z", b"d|Z"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            v.default_value[c] = get(prefixed)
-                .or_else(|| get(plain))
-                .map_or(0.0, |p| p.components[0]);
+        if let Some(components) = xyz {
+            v.default_value = components;
+        } else {
+            for (c, (plain, prefixed)) in [
+                (b"X".as_slice(), b"d|X".as_slice()),
+                (b"Y", b"d|Y"),
+                (b"Z", b"d|Z"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                v.default_value[c] = get(prefixed).or_else(|| get(plain)).unwrap_or(0.0);
+            }
         }
         if scn.doc.version < 7000 {
             if let Some(n) = e.node {
@@ -1103,9 +1223,7 @@ pub(crate) fn project(scn: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(
         }
         let dst_conns = scn.conns.dst(i);
         r.budget.sort_work(dst_conns.len())?;
-        let mut conns = alloc.collect(dst_conns.iter())?;
-        alloc.stable_sort(&mut conns, |a, b| a.1.cmp(b.1))?;
-        for (src, name) in crate::allocation::Temporary::new(conns)? {
+        let mut bind = |(src, name): (usize, &[u8])| {
             if let Some(k) = curve_index[src] {
                 let c = match name {
                     b"Y" | b"d|Y" => 1,
@@ -1113,9 +1231,22 @@ pub(crate) fn project(scn: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(
                     _ => 0,
                 };
                 v.curves[c] = Some(k);
-                if let Some(p) = get(name) {
-                    v.default_value[c] = p.components[0];
+                if let Some(value) = xyz
+                    .filter(|_| name == crate::syntax::XYZ_NAMES[c])
+                    .map(|v| v[c])
+                    .or_else(|| get(name))
+                {
+                    v.default_value[c] = value;
                 }
+            }
+        };
+        if dst_conns.iter().is_sorted_by(|a, b| a.1 <= b.1) {
+            dst_conns.iter().for_each(bind);
+        } else {
+            let mut conns = alloc.collect(dst_conns.iter())?;
+            alloc.stable_sort(&mut conns, |a, b| a.1.cmp(b.1))?;
+            for connection in crate::allocation::Temporary::new(conns)? {
+                bind(connection);
             }
         }
         alloc.push(&mut a.values, v)?;
@@ -1134,37 +1265,38 @@ pub(crate) fn project(scn: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(
             if name.is_empty() {
                 continue;
             }
-            let p = authored.ensure(dst, alloc)?.try_get_or_insert_with(
-                alloc.bytes(name)?,
-                alloc,
-                || {
-                    let mut p = match defaults[dst].get(name) {
-                        Some(p) => p.try_clone(alloc)?,
-                        None => EvaluatedProperty {
-                            flags: 0,
-                            components: if name == b"Lcl Scaling" {
-                                [1.0, 1.0, 1.0, 0.0]
-                            } else {
-                                [0.0; 4]
-                            },
-                            property_type: match name {
-                                b"Lcl Translation" => 9,
-                                b"Lcl Rotation" => 10,
-                                b"Lcl Scaling" => 11,
-                                _ => 0,
-                            },
-                            ..EvaluatedProperty::default()
+            let map = authored.ensure(dst, alloc)?;
+            if let Some(p) = map.get_mut(name) {
+                p.flags |= 0x2000;
+                continue;
+            }
+            let p = map.try_get_or_insert_with(alloc.bytes(name)?, alloc, || {
+                let mut p = match defaults[dst].get(name) {
+                    Some(p) => p.try_clone(alloc)?,
+                    None => EvaluatedProperty {
+                        flags: 0,
+                        components: if name == b"Lcl Scaling" {
+                            [1.0, 1.0, 1.0, 0.0]
+                        } else {
+                            [0.0; 4]
                         },
-                    };
-                    if scn.doc.version < 6000 && defaults[dst].get(name).is_none() {
-                        p.components[..3].copy_from_slice(&v.default_value);
-                    }
-                    p.flags |= 0x1001;
-                    p.value_str.clear();
-                    p.value_blob.clear();
-                    Ok(p)
-                },
-            )?;
+                        property_type: match name {
+                            b"Lcl Translation" => 9,
+                            b"Lcl Rotation" => 10,
+                            b"Lcl Scaling" => 11,
+                            _ => 0,
+                        },
+                        ..EvaluatedProperty::default()
+                    },
+                };
+                if scn.doc.version < 6000 && defaults[dst].get(name).is_none() {
+                    p.components[..3].copy_from_slice(&v.default_value);
+                }
+                p.flags |= 0x1001;
+                p.value_str.clear();
+                p.value_blob.clear();
+                Ok(p)
+            })?;
             p.flags |= 0x2000;
         }
     }
@@ -1191,19 +1323,16 @@ pub(crate) fn project(scn: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(
         };
         let dst_conns = scn.conns.dst(i);
         r.budget.sort_work(dst_conns.len())?;
-        // Precharge the dedup set and value list before the first insertion.
+        // Consume each index once, restoring it for the next layer below.
+        // Keep the conservative charge for deduplication and the value list.
         r.budget.charge(dst_conns.len(), 80)?;
-        let mut seen = BTreeSet::new();
         for (src, name) in dst_conns {
             if !name.is_empty() {
                 continue;
             }
-            let Some(value) = value_index[src] else {
+            let Some(value) = value_index[src].take() else {
                 continue;
             };
-            if !seen.try_insert(value, alloc)? {
-                continue;
-            }
             alloc.push(&mut layer.values, value)?;
             let src_conns = scn.conns.src(src);
             r.budget.work(src_conns.len())?;
@@ -1223,6 +1352,9 @@ pub(crate) fn project(scn: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(
                     )?;
                 }
             }
+        }
+        for &k in &layer.values {
+            value_index[a.values[k].element] = Some(k);
         }
         r.budget.sort_work(layer.bindings.len())?;
         alloc.stable_sort(&mut layer.bindings, |a, b| {
@@ -1252,17 +1384,17 @@ pub(crate) fn project(scn: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(
         let dst_conns = scn.conns.dst(i);
         r.budget.sort_work(dst_conns.len())?;
         r.budget.charge(dst_conns.len(), 80)?;
-        let mut seen = BTreeSet::new();
         let mut layers = Vec::new();
         for (src, name) in dst_conns {
             if !name.is_empty() {
                 continue;
             }
-            if let Some(k) = layer_index[src] {
-                if seen.try_insert(k, alloc)? {
-                    alloc.push(&mut layers, k)?;
-                }
+            if let Some(k) = layer_index[src].take() {
+                alloc.push(&mut layers, k)?;
             }
+        }
+        for &k in &layers {
+            layer_index[a.layers[k].element] = Some(k);
         }
         alloc.push(
             &mut a.stacks,
@@ -1280,7 +1412,11 @@ pub(crate) fn project(scn: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(
     drop(by_creation);
     a.default_stack =
         (0..a.stacks.len()).min_by_key(|&i| scn.elements[a.stacks[i].element].ordinal);
-    let mut property_count = a.properties.len();
+    let mut property_count = a
+        .properties
+        .len()
+        .checked_add(xyz_count)
+        .ok_or(Error::LimitExceeded(crate::Limit::Allocation))?;
     for map in authored.maps.values() {
         property_count = property_count
             .checked_add(map.len())
@@ -1289,7 +1425,9 @@ pub(crate) fn project(scn: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(
     // Shared template lists are not copied into the table (see below).
     for (&i, map) in &defaults.per_element.maps {
         for (name, _) in map {
-            if !authored[i].contains_key(name) {
+            let authored_xyz =
+                compact_bits(i).is_some() && crate::syntax::XYZ_NAMES.contains(&name.as_slice());
+            if !authored_xyz && !authored[i].contains_key(name) {
                 property_count = property_count
                     .checked_add(1)
                     .ok_or(Error::LimitExceeded(crate::Limit::Allocation))?;
@@ -1297,13 +1435,53 @@ pub(crate) fn project(scn: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(
         }
     }
     if scn.lean {
-        for (i, map) in std::mem::take(&mut defaults.per_element.maps)
-            .into_iter()
-            .chain(std::mem::take(&mut authored.maps))
-        {
-            for (name, p) in map {
-                a.properties
-                    .try_insert_bounded((i, name), p, alloc, property_count)?;
+        let sorted = a.properties.is_empty() && defaults.per_element.maps.is_empty();
+        let maps = std::mem::take(&mut authored.maps);
+        if sorted && xyz_count == 0 {
+            let entries = maps
+                .into_iter()
+                .flat_map(|(i, map)| map.into_iter().map(move |(name, p)| ((i, name), p)));
+            a.properties = BTreeMap::try_from_sorted_unique(entries, alloc, property_count)?;
+        } else {
+            // Emit channels in element order alongside ordinary authored
+            // maps. Every source is already sorted by name and disjoint.
+            type PushProperty<'a> =
+                dyn FnMut((usize, Vec<u8>), EvaluatedProperty) -> Result<(), Error> + 'a;
+            let publish = |push: &mut PushProperty<'_>| {
+                let mut maps = maps.into_iter().peekable();
+                for i in 0..scn.elements.len() {
+                    if let Some((_, map)) = maps.next_if(|(j, _)| *j == i) {
+                        for (name, p) in map {
+                            push((i, name), p)?;
+                        }
+                    } else if let Some(bits) = compact_bits(i) {
+                        let props = scene_property::xyz_properties(
+                            bits,
+                            limits.max_properties,
+                            limits.max_allocation,
+                        )
+                        .map_err(crate::api::property_error)?;
+                        for p in props {
+                            push((i, alloc.bytes(p.name)?), property(&p, alloc)?)?;
+                        }
+                    }
+                }
+                Ok(())
+            };
+            if sorted {
+                a.properties = BTreeMap::try_fill_sorted_unique(alloc, property_count, publish)?;
+            } else {
+                for (i, map) in std::mem::take(&mut defaults.per_element.maps) {
+                    for (name, p) in map {
+                        a.properties
+                            .try_insert_bounded((i, name), p, alloc, property_count)?;
+                    }
+                }
+                publish(&mut |key, p| {
+                    a.properties
+                        .try_insert_bounded(key, p, alloc, property_count)?;
+                    Ok(())
+                })?;
             }
         }
         // Shared template defaults stay one list per template; lookups fall
@@ -1591,6 +1769,16 @@ pub(crate) fn scale_helpers(
                     constant[i] = crate::legacy::defaults(doc, props, node, ascii, &budget)?;
                     continue;
                 }
+                if let Some(bits) = deferred.xyz(node) {
+                    let direct = scene_property::xyz_properties(
+                        bits,
+                        limits.max_properties,
+                        limits.max_allocation,
+                    )
+                    .map_err(crate::api::property_error)?;
+                    constant[i] = direct.map(|p| p.value_real[0]);
+                    continue;
+                }
                 let restored = deferred
                     .restore(node, &limits.syntax)
                     .map_err(crate::canon_scene::syntax_error)?;
@@ -1639,6 +1827,13 @@ pub(crate) fn scale_helpers(
             continue;
         }
         let node = e.node.ok_or("animation: curve source")?;
+        if let Some(values) = deferred.curve_values(node) {
+            budget.work(values.len())?;
+            ranges[i] = Some(crate::syntax::curve_range(
+                values.iter().map(|x| f64::from(f32::from_le_bytes(*x))),
+            ));
+            continue;
+        }
         let restored = deferred
             .restore(node, &limits.syntax)
             .map_err(crate::canon_scene::syntax_error)?;
@@ -1682,15 +1877,7 @@ pub(crate) fn scale_helpers(
         budget.work(crate::canon_dom::data_len(doc, value_node)?)?;
         let values = crate::canon_dom::node_data(doc, value_node, ascii, &budget)?;
         ranges[i] = Some(match values {
-            crate::canon_dom::NodeData::Reals(v) => budget
-                .scratch(v)?
-                .into_iter()
-                .fold(None::<(f64, f64)>, |acc, x| {
-                    Some(acc.map_or((x, x), |(a, b)| {
-                        (if a < x { a } else { x }, if b > x { b } else { x })
-                    }))
-                })
-                .unwrap_or((0.0, 0.0)),
+            crate::canon_dom::NodeData::Reals(v) => crate::syntax::curve_range(budget.scratch(v)?),
             _ => (0.0, 0.0),
         });
     }
@@ -1899,6 +2086,164 @@ Connections: {
  C: "OP",2,5,"Lcl Translation"
 }
 "#;
+    fn binary_curve(big_endian: bool, wide: bool) -> CanonScene<'static> {
+        let mut s = crate::canon_scene::project_with(INPUT, &DumpLimits::default(), false).unwrap();
+        let mut set = |name: &[u8], kind: u8, mut bytes: Vec<u8>| {
+            let width = if matches!(kind, b'l' | b'd') { 8 } else { 4 };
+            if big_endian {
+                for word in bytes.chunks_exact_mut(width) {
+                    word.reverse();
+                }
+            }
+            let n = s.doc.nodes.iter().find(|n| n.name == name).unwrap();
+            s.doc.properties[n.properties.start] = Property::Array {
+                kind,
+                count: bytes.len() / width,
+                big_endian,
+                bytes: bytes.into(),
+            };
+        };
+        set(
+            b"KeyTime",
+            b'l',
+            [-1, 0, 46186158000, 46186158000]
+                .map(i64::to_le_bytes)
+                .concat(),
+        );
+        let values = [-0.0f32, 1.25, -3.0, 4.0];
+        if wide {
+            set(
+                b"KeyValueFloat",
+                b'd',
+                values.map(|v| f64::from(v).to_le_bytes()).concat(),
+            );
+        } else {
+            set(
+                b"KeyValueFloat",
+                b'f',
+                values.map(f32::to_le_bytes).concat(),
+            );
+        }
+        set(
+            b"KeyAttrFlags",
+            b'i',
+            [0x3000408, 4].map(i32::to_le_bytes).concat(),
+        );
+        set(
+            b"KeyAttrDataFloat",
+            b'f',
+            [
+                0.5,
+                -0.25,
+                f32::from_bits(0x23450023),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ]
+            .map(f32::to_le_bytes)
+            .concat(),
+        );
+        set(
+            b"KeyAttrRefCount",
+            b'i',
+            [2, 2].map(i32::to_le_bytes).concat(),
+        );
+        s
+    }
+
+    fn read_curve(s: &CanonScene<'_>, bytes: usize, work: usize) -> Result<AnimationCurve, Error> {
+        let i = s
+            .elements
+            .iter()
+            .position(|e| e.ty == T::AnimCurve)
+            .unwrap();
+        let children = scene_property::PropertyIndex::build(&s.doc, usize::MAX).unwrap();
+        let _scope = crate::allocation::LoadScope::new(bytes);
+        let budget = Budget::new(bytes, work, Path::Curves);
+        Reader {
+            doc: &s.doc,
+            ascii: false,
+            elements: &s.elements,
+            children: &children,
+            budget: &budget,
+        }
+        .curve(i, s.elements[i].node.unwrap(), usize::MAX, 4)
+    }
+
+    #[test]
+    fn borrowed_curve_arrays_match_projected_keys_and_need_only_output_storage() {
+        let projected = read_curve(&binary_curve(true, false), usize::MAX, 20).unwrap();
+        assert_eq!(projected.keys[1].interpolation, Interpolation::Cubic);
+        assert_eq!(projected.keys[2].interpolation, Interpolation::Linear);
+        assert_eq!(projected.keys[1].right.dx, 35.0f32 * 0.0001);
+        for wide in [false, true] {
+            let s = binary_curve(false, wide);
+            let bytes = 4 * std::mem::size_of::<Keyframe>();
+            let curve = read_curve(&s, bytes, 20).unwrap();
+            assert_eq!(curve, projected);
+            assert_eq!(curve.keys[0].value.to_bits(), (-0.0f64).to_bits());
+            assert_eq!(
+                read_curve(&s, bytes - 1, 20),
+                Err(Error::LimitExceeded(crate::Limit::Allocation))
+            );
+            assert_eq!(
+                read_curve(&s, bytes, 19),
+                Err(Error::LimitExceeded(crate::Limit::AnimationWork))
+            );
+        }
+    }
+
+    #[test]
+    fn borrowed_curve_arrays_retain_errors_and_nan_attribute_conversion() {
+        for (name, replacement, error) in [
+            (
+                b"KeyTime".as_slice(),
+                2i64.to_le_bytes().to_vec(),
+                "animation: unsorted key times",
+            ),
+            (
+                b"KeyValueFloat",
+                f32::NAN.to_le_bytes().to_vec(),
+                "animation: nonfinite key value",
+            ),
+            (
+                b"KeyAttrRefCount",
+                0i32.to_le_bytes().to_vec(),
+                "animation: invalid attribute repetition",
+            ),
+        ] {
+            let mut s = binary_curve(false, false);
+            let n = s.doc.nodes.iter().find(|n| n.name == name).unwrap();
+            let Property::Array { bytes, .. } = &mut s.doc.properties[n.properties.start] else {
+                unreachable!()
+            };
+            bytes.to_mut()[..replacement.len()].copy_from_slice(&replacement);
+            assert_eq!(read_curve(&s, usize::MAX, 20), Err(error.into()));
+        }
+        let with_nan = |big_endian| {
+            let mut s = binary_curve(big_endian, false);
+            let n = s
+                .doc
+                .nodes
+                .iter()
+                .find(|n| n.name == b"KeyAttrDataFloat")
+                .unwrap();
+            let Property::Array { bytes, .. } = &mut s.doc.properties[n.properties.start] else {
+                unreachable!()
+            };
+            let bits = 0x7f800123u32;
+            bytes.to_mut()[8..12].copy_from_slice(&if big_endian {
+                bits.to_be_bytes()
+            } else {
+                bits.to_le_bytes()
+            });
+            read_curve(&s, usize::MAX, 20).unwrap()
+        };
+        assert_eq!(with_nan(false), with_nan(true));
+    }
+
     #[test]
     fn every_curve_array_is_preflighted_before_helper_decoding() {
         for name in [

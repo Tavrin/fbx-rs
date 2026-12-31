@@ -1,6 +1,6 @@
 [package]
 name = "fbx-rs"
-version = "0.1.4"
+version = "0.1.6-dev"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -11,6 +11,26 @@ keywords = ["fbx", "3d", "mesh", "gamedev", "import"]
 categories = ["parser-implementations", "game-development", "graphics"]
 include = [
     "/src/**/*.rs",
+    "/reference/pins.json",
+    "/reference/coverage-engine-converted.json",
+    "/examples/meshopt_lod.rs",
+    "/examples/nurbs.rs",
+    "/docs/NURBS.md",
+    "/tests/nurbs.rs",
+    "/tests/deformed_positions.rs",
+    "/tests/dq_skinning.rs",
+    "/tests/fixtures/dq-pivot.fbx",
+    "/tests/constraints.rs",
+    "/tests/constraint_solver.rs",
+    "/tests/constraint_direction.rs",
+    "/docs/CONSTRAINTS.md",
+    "/examples/constraints.rs",
+    "/examples/skin_pose.rs",
+    "/docs/SKINNING.md",
+    "/tests/inline_materials.rs",
+    "/tests/authored_metadata.rs",
+    "/tests/fixtures/allocation-rich.fbx",
+    "/tests/fixtures/constraint-arm.fbx",
     "/README.md",
     "/CHANGELOG.md",
     "/LICENSE-MIT",

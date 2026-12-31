@@ -11,6 +11,9 @@ target=$(cargo metadata --locked --format-version 1 --no-deps | python3 -c 'impo
 mkdir -p site
 # Keep the release download small. Leave debug names in the Cargo output.
 wasm-bindgen --target web --no-typescript --remove-name-section --out-dir site "$target/wasm32-unknown-unknown/release/fbx_browser.wasm"
+# File URLs have opaque origins. Bundle a classic worker that has no
+# module dependencies and initializes straight from embedded bytes.
+wasm-bindgen --target no-modules --no-typescript --remove-name-section --out-dir target/portable "$target/wasm32-unknown-unknown/release/fbx_browser.wasm"
 cp web/* site/
 python3 - <<'PY'
 import gzip, pathlib

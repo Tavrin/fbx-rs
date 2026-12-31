@@ -94,6 +94,45 @@ Connections: {{
 }
 
 #[test]
+fn duplicate_connections_are_local_to_each_layer_and_stack() {
+    let bytes = fixture("0,46186158000", "0,10", "4", "0,0,0,0", "2")
+        .replace(
+            "Objects: {",
+            r#"Objects: {
+ AnimationStack: 6, "AnimStack::Second", "" { }
+ AnimationLayer: 7, "AnimLayer::Shared", "" { }"#,
+        )
+        .replace(
+            "Connections: {",
+            r#"Connections: {
+ C: "OO",4,7
+ C: "OO",4,3
+ C: "OO",4,7
+ C: "OO",7,2
+ C: "OO",3,2
+ C: "OO",3,6
+ C: "OO",7,6
+ C: "OO",7,6"#,
+        );
+    let s = load(bytes.as_bytes(), &LoadOptions::default()).unwrap();
+    assert_eq!(s.animation_layers().len(), 2);
+    for layer in s.animation_layers() {
+        assert_eq!(layer.values, [0]);
+        assert_eq!(layer.bindings.len(), 1);
+        assert_eq!(layer.bindings[0].property, b"Lcl Translation");
+    }
+    assert_eq!(s.animation_stacks().len(), 2);
+    for stack in s.animation_stacks() {
+        let ids: Vec<_> = stack
+            .layers
+            .iter()
+            .map(|&k| s.animation_layers()[k].source_id)
+            .collect();
+        assert_eq!(ids, if stack.source_id == 2 { [7, 3] } else { [3, 7] });
+    }
+}
+
+#[test]
 fn linear_property_and_scene_evaluation() {
     let bytes = fixture("0,46186158000", "0,10", "4", "0,0,0,0", "2");
     let s = load(bytes.as_bytes(), &LoadOptions::default()).unwrap();

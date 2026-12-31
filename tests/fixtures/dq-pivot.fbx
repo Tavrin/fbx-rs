@@ -1,0 +1,73 @@
+; FBX 7.4.0 project file
+; Two coincident joints, one rotating about the pivot (1,2,0).
+; The fourth point is unweighted. Its instance moves independently.
+GlobalSettings: {
+ Properties70: {
+  P: "UnitScaleFactor", "double", "Number", "",100
+ }
+}
+Objects: {
+ Geometry: 1, "Geometry::Quad", "Mesh" {
+  Vertices: *12 { a: 1,0,0, 0,1,0, 0,0,1, 1,1,1 }
+  PolygonVertexIndex: *4 { a: 0,1,2,-4 }
+ }
+ Model: 2, "Model::Quad", "Mesh" {
+  Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",10,0,0 }
+ }
+ Model: 3, "Model::Stationary", "LimbNode" {
+  Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",1,2,0 }
+ }
+ Model: 4, "Model::Turning", "LimbNode" {
+  Properties70: {
+   P: "Lcl Translation", "Lcl Translation", "", "A",1,2,0
+   P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+  }
+ }
+ Deformer: 5, "Deformer::Blend", "Skin" {
+  SkinningType: "Blend"
+  Indexes: *2 { a: 2,0 }
+  BlendWeights: *2 { a: 1,0.25 }
+ }
+ Deformer: 6, "SubDeformer::Stationary", "Cluster" {
+  Indexes: *3 { a: 0,1,2 }
+  Weights: *3 { a: 2,2,2 }
+  Transform: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,-1,-2,0,1 }
+  TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,1,2,0,1 }
+ }
+ Deformer: 7, "SubDeformer::Turning", "Cluster" {
+  Indexes: *3 { a: 0,1,2 }
+  Weights: *3 { a: 2,2,2 }
+  Transform: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,-1,-2,0,1 }
+  TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,1,2,0,1 }
+ }
+ AnimationStack: 17, "AnimStack::Turn", "" {
+  Properties70: {
+   P: "LocalStart", "KTime", "Time", "",0
+   P: "LocalStop", "KTime", "Time", "",46186158000
+  }
+ }
+ AnimationLayer: 18, "AnimLayer::Base", "" {}
+ AnimationCurveNode: 19, "AnimCurveNode::R", "" {}
+ AnimationCurve: 20, "AnimCurve::Z", "" {
+  KeyTime: *2 { a: 0,46186158000 }
+  KeyValueFloat: *2 { a: 0,180 }
+  KeyAttrFlags: *1 { a: 4 }
+  KeyAttrDataFloat: *4 { a: 0,0,0,0 }
+  KeyAttrRefCount: *1 { a: 2 }
+ }
+}
+Connections: {
+ C: "OO",1,2
+ C: "OO",2,0
+ C: "OO",3,0
+ C: "OO",4,0
+ C: "OO",5,1
+ C: "OO",7,5
+ C: "OO",6,5
+ C: "OO",3,6
+ C: "OO",4,7
+ C: "OO",18,17
+ C: "OO",19,18
+ C: "OP",19,4,"Lcl Rotation"
+ C: "OP",20,19,"d|Z"
+}

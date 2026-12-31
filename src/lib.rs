@@ -42,9 +42,12 @@
 //!   triangulation), materials, textures (paths and embedded content),
 //!   cameras and lights, and the scene settings.
 //! - Stored skins, bind/rest poses, bones and blend shapes are converted;
-//!   mesh positions stay undeformed. Animation curves, layers and pose evaluation
+//!   source positions stay undeformed. Use [`Scene::deformed_positions`] for
+//!   world-space control points with linear, rigid, dual-quaternion or blended
+//!   skinning. Animation curves, layers and pose evaluation
 //!   are exposed through [`Scene`]. NURBS geometry, caches, constraints and audio
-//!   are listed in [`Scene::unsupported`].
+//!   are listed in [`Scene::unsupported`]. Use [`nurbs::surfaces`] separately
+//!   to turn untrimmed surfaces into indexed triangles in source space.
 //! - Files older than FBX 5.8 and FBX 7.0 are rejected with [`Error::Parse`].
 //! - Only the default [`LoadOptions`] (right-handed Y-up, 1 m units) are
 //!   implemented; other values return [`Error::UnsupportedOptions`].
@@ -140,6 +143,8 @@ pub use mesh_path::{AttributeStream, MeshoptMesh, MeshoptOptions, MeshoptPart};
 pub use meshoptimizer_rs;
 mod report;
 pub use report::{ImportReport, MeshReport, ScaleHelper, SpaceReport, TextureLink};
+pub mod constraints;
+pub mod nurbs;
 pub mod syntax;
 
 // Converter internals: public only for the parity tooling (unstable). Without
@@ -222,7 +227,7 @@ pub mod scene_surface;
 pub mod scene_transform;
 
 pub use api::{
-    load, load_with_limits, Axis, Camera, ColorSet, CoordinateAxes, Error, Face,
+    load, load_detailed, load_with_limits, Axis, Camera, ColorSet, CoordinateAxes, Error, Face,
     GeometryTransformHandling, InheritModeHandling, Light, LightKind, Limit, Limits, LoadOptions,
     Material, MaterialFeature, MaterialMap, MaterialTexture, Matrix, Mesh, MeshPart, Node, Scene,
     SceneSettings, SourceProperty, SpaceConversion, Texture, TextureLayer, Transform, Unsupported,

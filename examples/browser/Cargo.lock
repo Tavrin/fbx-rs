@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "fbx-rs"
-version = "0.1.4"
+version = "0.1.6-dev"
 dependencies = [
  "miniz_oxide",
 ]

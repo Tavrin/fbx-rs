@@ -24,6 +24,11 @@ ufbx function it follows (`ufbxi_...` names) and lives in these files of
   offsets and in-between target weights.
 - `scene_geometry.rs`, `scene_mesh.rs`, `scene_surface.rs`: mesh conversion,
   attribute layers and triangulation.
+- `nurbs/read.rs` and `nurbs/tessellate.rs`: NURBS field conventions
+  (`ufbxi_read_nurbs_surface`, `ufbxi_read_nurbs_curve`), wrapped spans
+  and area-weighted normals (`ufbxi_tessellate_nurbs_surface_imp`).
+  The opt-in sampler uses its own B-spline arithmetic and is compared
+  with tolerances, independently of scene parity.
 - `scene_material.rs`: material and texture conversion, shader maps,
   relative file names.
 - `scene_node.rs`, `scene_transform.rs`, `scene_property.rs`: transforms,

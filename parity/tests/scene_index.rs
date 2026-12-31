@@ -250,3 +250,48 @@ Connections: {
         1
     );
 }
+
+#[test]
+fn legacy_timeline_links_only_omit_an_implicit_editor_root() {
+    let source = r#"; FBX 6.0.0 project file
+Objects: {
+    TimelineXTrack: "TimelineTrack::Shot", "Shot" { }
+}
+Connections: {
+    Connect: "OO", "TimelineTrack::Shot", "Timeline::Edit root"
+}
+"#;
+    let limits = scene::Limits::default();
+    let doc = parse(source);
+    let index = scene::index(&doc, &limits).unwrap();
+    assert_eq!(index.objects.len(), 1);
+    assert!(index.connections.is_empty());
+    let limited = scene::Limits {
+        max_connections: 0,
+        ..limits.clone()
+    };
+    assert!(matches!(
+        scene::index(&doc, &limited),
+        Err(scene::Error::LimitExceeded("connections"))
+    ));
+    let declared = source.replace(
+        "Objects: {",
+        "Objects: {\n Timeline: \"Timeline::Edit root\", \"Edit\" { }",
+    );
+    let doc = parse(&declared);
+    let index = scene::index(&doc, &limits).unwrap();
+    assert_eq!(index.objects.len(), 2);
+    assert_eq!(index.connections.len(), 1);
+    assert_eq!(index.connections[0].destination, Some(0));
+    for malformed in [
+        source.replace("TimelineXTrack", "Model"),
+        source.replace("Timeline::Edit root", "Timeline::Other"),
+        source.replace("OO", "OP"),
+        source.replacen("TimelineTrack::Shot", "TimelineTrack::Gone", 1),
+    ] {
+        assert!(matches!(
+            scene::index(&parse(&malformed), &limits),
+            Err(scene::Error::InvalidDom)
+        ));
+    }
+}

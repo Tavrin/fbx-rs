@@ -184,6 +184,99 @@ impl<K: Ord, V> Map<K, V> {
     {
         self.find(key).is_some()
     }
+    fn append_node(
+        &mut self,
+        key: K,
+        value: V,
+        parent: Option<usize>,
+        budget: &Budget,
+        growth_ceiling: usize,
+    ) -> Result<usize, Error> {
+        let i = self.nodes.len();
+        if self.nodes.len() == self.nodes.capacity() {
+            let minimum = self
+                .nodes
+                .len()
+                .checked_add(1)
+                .ok_or(Error::LimitExceeded(crate::Limit::Allocation))?;
+            let target = self
+                .nodes
+                .capacity()
+                .checked_mul(2)
+                .unwrap_or(minimum)
+                .max(4)
+                .min(growth_ceiling)
+                .max(minimum);
+            let additional = target - self.nodes.len();
+            budget.reserve(&mut self.nodes, additional)?;
+        }
+        self.nodes.push(Node {
+            pair: Some((key, value)),
+            left: None,
+            right: None,
+            parent,
+            height: 1,
+        });
+        self.release.update(
+            self.nodes
+                .capacity()
+                .checked_mul(std::mem::size_of::<Node<K, V>>())
+                .ok_or(Error::LimitExceeded(crate::Limit::Allocation))?,
+        );
+        Ok(i)
+    }
+
+    /// Build a balanced index in linear time from already ordered records.
+    /// Keep the ordinary growth policy so consumed input storage can be
+    /// released while the destination is filled.
+    pub fn try_from_sorted_unique(
+        entries: impl IntoIterator<Item = (K, V)>,
+        budget: &Budget,
+        growth_ceiling: usize,
+    ) -> Result<Self, Error> {
+        Self::try_fill_sorted_unique(budget, growth_ceiling, |push| {
+            for (key, value) in entries {
+                push(key, value)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Allow a fallible producer to expand compact records directly into
+    /// the sorted table, without allocating an intermediate collection.
+    pub fn try_fill_sorted_unique(
+        budget: &Budget,
+        growth_ceiling: usize,
+        fill: impl FnOnce(&mut dyn FnMut(K, V) -> Result<(), Error>) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        let mut map = Self::new();
+        fill(&mut |key, value| {
+            if let Some((previous, _)) = map.nodes.last().and_then(|n| n.pair.as_ref()) {
+                if previous >= &key {
+                    return Err("property map: expected strictly increasing keys".into());
+                }
+            }
+            map.append_node(key, value, None, budget, growth_ceiling)?;
+            Ok(())
+        })?;
+        map.root = map.link_range(0, map.len(), None);
+        Ok(map)
+    }
+
+    // Each call halves the range, so recursion depth is bounded by the
+    // number of bits in a vector index, independent of input key order.
+    fn link_range(&mut self, start: usize, end: usize, parent: Option<usize>) -> Option<usize> {
+        if start == end {
+            return None;
+        }
+        let i = start + (end - start) / 2;
+        self.nodes[i].parent = parent;
+        self.nodes[i].left = self.link_range(start, i, Some(i));
+        self.nodes[i].right = self.link_range(i + 1, end, Some(i));
+        self.update(i);
+        Some(i)
+    }
+
     fn insert_index(
         &mut self,
         key: K,
@@ -216,37 +309,7 @@ impl<K: Ord, V> Map<K, V> {
                 }
             }
         }
-        let i = self.nodes.len();
-        if self.nodes.len() == self.nodes.capacity() {
-            let minimum = self
-                .nodes
-                .len()
-                .checked_add(1)
-                .ok_or(Error::LimitExceeded(crate::Limit::Allocation))?;
-            let target = self
-                .nodes
-                .capacity()
-                .checked_mul(2)
-                .unwrap_or(minimum)
-                .max(4)
-                .min(growth_ceiling)
-                .max(minimum);
-            let additional = target - self.nodes.len();
-            budget.reserve(&mut self.nodes, additional)?;
-        }
-        self.nodes.push(Node {
-            pair: Some((key, value)),
-            left: None,
-            right: None,
-            parent,
-            height: 1,
-        });
-        self.release.update(
-            self.nodes
-                .capacity()
-                .checked_mul(std::mem::size_of::<Node<K, V>>())
-                .ok_or(Error::LimitExceeded(crate::Limit::Allocation))?,
-        );
+        let i = self.append_node(key, value, parent, budget, growth_ceiling)?;
         match parent {
             None => self.root = Some(i),
             Some(p) if left => self.nodes[p].left = Some(i),
@@ -394,6 +457,30 @@ impl<K: Ord> Set<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sorted_construction_supports_lookup_replacement_and_later_rotations() {
+        for n in 0..=65 {
+            let budget = Budget::new(1 << 20);
+            let mut map =
+                Map::try_from_sorted_unique((0..n).map(|i| (2 * i, i)), &budget, n).unwrap();
+            assert_eq!(
+                map.height(map.root),
+                usize::try_from(usize::BITS - n.leading_zeros()).unwrap()
+            );
+            for i in (0..n).rev() {
+                assert_eq!(map.get(&(2 * i)), Some(&i));
+                assert_eq!(map.try_insert(2 * i, 2 * i, &budget).unwrap(), Some(i));
+                assert_eq!(map.try_insert(2 * i + 1, 2 * i + 1, &budget).unwrap(), None);
+            }
+            assert!(map.into_iter().eq((0..2 * n).map(|i| (i, i))));
+        }
+        let budget = Budget::new(1 << 20);
+        for entries in [[(3, 0), (2, 0)], [(1, 0), (1, 0)]] {
+            assert!(Map::try_from_sorted_unique(entries, &budget, 2).is_err());
+        }
+        assert!(Map::try_from_sorted_unique([(1, 1)], &Budget::new(0), 1).is_err());
+    }
+
     #[test]
     fn mixed_rotations_preserve_parent_links_and_order() {
         let budget = Budget::new(1 << 20);

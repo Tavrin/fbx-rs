@@ -5,6 +5,19 @@ order of every list, as ufbx 0.23.1 loaded with the same import options, with
 the deliberate edge case differences below. This page says how
 that is checked, on which files, with what result, and what is not covered.
 
+## Shared mesh transforms in the development checkout
+
+`tests/shared_geometry.rs` compares a parent and child using the same mesh
+against equivalent nodes with two copies of that mesh. It checks transformed
+positions and the evaluated geometry matrices. This is a separate regression
+from the historical parity corpus.
+
+For an instanced mesh with geometric offsets, ufbx can insert one helper
+node per attachment under its modify-geometry profile. The Rust scene keeps
+the authored nodes with attachment matrices. Include `geometry_to_world`
+when comparing rendered positions. A matching set of positions alone
+does not establish the same hierarchy, node count or animation behavior.
+
 ## How equivalence with ufbx is checked
 
 Both sides write the same canonical text format, `fbx-scene-canon/1`
@@ -573,14 +586,15 @@ in the converter.
   has two cube variants; authored root/UV and binary-container fixtures extend
   those paths. Pre-6000 camera, light, nested material and link variants are
   outside this qualified set.
-- Mesh positions stay undeformed: evaluation returns transforms, channel
-  weights and skin matrices. Applying skin influences and sparse offsets to
-  the vertex arrays remains the caller's responsibility.
+- The canonical comparison covers source positions, transforms, channel
+  weights and skin matrices. A [separate sampling check](SKINNING.md) covers
+  `Scene::deformed_positions`, which applies sparse offsets and skinning.
 - Camera and light modes the corpus does not contain: only three files carry
   cameras or lights. The other aperture, gate-fit and aspect branches are
   ported but not exercised.
 - Load options other than the defaults: they are rejected, not converted.
-- Browser WebAssembly: wasm32 was checked under Wasmtime only.
+- This corpus check used Wasmtime. The [Inspector checks](../examples/browser/README.md)
+  separately exercise a worker in Chromium, including the offline build.
 - Inputs beyond the qualified set: equivalence is shown on the 340 corpus
   files, seven legacy fixtures and the separately listed regressions, not
   proved in general.

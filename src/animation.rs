@@ -331,9 +331,10 @@ pub struct EvaluatedProperty {
     pub value_int: i64,
     /// Numeric components (unused components are zero).
     pub components: [f64; 4],
-    /// String value, retaining source bytes.
+    /// UTF-8 bytes of a string value. Empty for a plain `String` or
+    /// `KString` stored in an unknown encoding. See `value_blob` for the bytes.
     pub value_str: Vec<u8>,
-    /// Blob value.
+    /// Original bytes of a string or binary value, including non-UTF-8 text.
     pub value_blob: Vec<u8>,
 }
 impl EvaluatedProperty {

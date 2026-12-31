@@ -54,7 +54,9 @@ pub(super) fn validate(s: &Scene, budget: &Budget) -> R<()> {
     for &(owner, helper) in &s.bakes.scale_helpers {
         check(owner < n && helper < n)?;
     }
-    refs(&s.bakes.geometry_transforms, n)?;
+    for &(node, matrix) in &s.bakes.geometry_transforms {
+        check(node < n && matrix.0.iter().all(|v| v.is_finite()))?;
+    }
     check(n > 0 && a.nodes.len() == n && a.node_order.len() == n)?;
     check(a.ids.len() == s.element_count && a.creation.len() == s.element_count)?;
     check(a.channels.len() == s.blend_channels.len() && a.clusters.len() == s.skin_clusters.len())?;
@@ -481,7 +483,7 @@ mod tests {
         template_reference_count: |s| s.animation.template_of = vec![None; s.element_count + 1],
         bake_helper_owner: |s| s.bakes.scale_helpers.push((s.nodes.len(), 0)),
         bake_helper_node: |s| s.bakes.scale_helpers.push((0, s.nodes.len())),
-        bake_geometry_node: |s| s.bakes.geometry_transforms.push(s.nodes.len()),
+        bake_geometry_node: |s| s.bakes.geometry_transforms.push((s.nodes.len(), Matrix::IDENTITY)),
         empty_hierarchy: |s| { s.nodes.clear(); s.animation.nodes.clear(); s.animation.node_order.clear(); },
         node_mesh: |s| s.nodes[1].mesh = Some(s.meshes.len()),
         node_material: |s| s.nodes[1].materials.push(s.materials.len()),

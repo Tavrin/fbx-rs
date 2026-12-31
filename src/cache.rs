@@ -3,7 +3,8 @@
 //!
 //! [`Scene::write_cache`] serializes a scene under a [`CacheKey`];
 //! [`read`] returns the scene again when the key matches byte for byte.
-//! The key holds the cache format version, the crate version, the
+//! The key holds the cache format version, the crate version, a revision for
+//! import semantics, the
 //! [`LoadOptions`], the [`Limits`] and a digest of the source file that the
 //! caller computes (for example a BLAKE3 or SHA-256 of the FBX bytes). Any
 //! difference, including a different crate version, is a
@@ -32,13 +33,13 @@
 //! }
 //! ```
 //!
-//! # Format `fbx-rs-scene-cache/1`
+//! # Format `fbx-rs-scene-cache/2`
 //!
 //! Little-endian throughout:
 //!
 //! ```text
 //! 0   magic     b"FBXRSSC\0"
-//! 8   format    u32 = 1
+//! 8   format    u32 = 2
 //! 12  key       u32 length + CacheKey bytes
 //! ..  sections  u32 count (18), then per section {tag [u8; 4], offset u64, length u64}
 //! ..  payload   SCEN NODE MESH MATL TEXR CAMR LGHT BONE SKND SKCL BLND BLCH
@@ -53,9 +54,11 @@
 //!
 //! `BAKE` stores the import-report load facts: source axes (`Option`), target
 //! axes, source and target unit sizes, geometry scale, root quaternion,
-//! mirror axis (`Option`), helper (owner, node) pairs, and geometric-transform
-//! node indices, in that order. Scalars use the encodings above; each axes
-//! record is three axis codes and each helper pair is two `usize` values.
+//! mirror axis (`Option`), helper (owner, node) pairs and geometric transforms
+//! as (node, matrix) pairs. Each matrix has 12 column-major `f64` values.
+//! `SKND` retains an incomplete-binding flag after the skinning method.
+//! `MESH` records instance-specific deformer ambiguity after the blend list.
+//! Version 1 entries return [`MissReason::FormatVersion`].
 //! In `ANIM`, shared template maps and per-element optional template indices
 //! follow authored properties, before evaluation nodes. Template maps store
 //! byte-string keys and evaluated properties in strictly ascending key order.
@@ -85,7 +88,12 @@ use crate::{
 use std::io::{self, Write};
 
 /// Version of the sidecar layout written by this crate.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
+
+// Bump when an importer change within a crate version changes stored
+// values without changing the layout. Revision 1 fixes extrapolation of
+// authored blend weights on the other side of the base shape.
+const IMPORT_REVISION: u32 = 1;
 
 const MAGIC: [u8; 8] = *b"FBXRSSC\0";
 const TRAILER_TAG: [u8; 4] = *b"CSRF";
@@ -98,7 +106,7 @@ const TAGS: [[u8; 4]; SECTION_COUNT] = [
 /// Literal identity of a cached load, compared byte for byte; no hash
 /// function is applied.
 ///
-/// Holds [`FORMAT_VERSION`], the crate version, the [`LoadOptions`], the
+/// Holds [`FORMAT_VERSION`], the crate version, import revision, [`LoadOptions`], the
 /// [`Limits`] and the caller's digest of the source file. Limits are part of
 /// the key because a scene that loaded under looser limits must not be
 /// returned to a caller whose limits would have refused it.
@@ -221,6 +229,7 @@ impl CacheKey {
         }
         bytes.push(digest_len);
         bytes.extend_from_slice(digest);
+        bytes.extend_from_slice(&IMPORT_REVISION.to_le_bytes());
         Ok(Self { bytes })
     }
 
@@ -467,7 +476,7 @@ const SECTIONS: [Encode; SECTION_COUNT] = [
 ];
 
 impl Scene {
-    /// Write this scene as a `fbx-rs-scene-cache/1` sidecar under `key`;
+    /// Write this scene as a `fbx-rs-scene-cache/2` sidecar under `key`;
     /// see [`crate::cache`]. Deterministic: equal scenes write equal bytes.
     ///
     /// The scene is encoded twice (once to size the sections, once to write
@@ -1097,6 +1106,7 @@ record_codec!(Mesh {
     generated_normals: bool,
     skin_deformers: Vec<usize>,
     blend_deformers: Vec<usize>,
+    instance_deformers: bool,
 });
 struct_codec!(Node {
     base: ElementInfo,
@@ -1262,7 +1272,7 @@ struct_codec!(SpaceReport {
 struct_codec!(LoadBakes {
     space: SpaceReport,
     scale_helpers: Vec<(usize, usize)>,
-    geometry_transforms: Vec<usize>,
+    geometry_transforms: Vec<(usize, Matrix)>,
 });
 record_codec!(SceneSettings {
     axes: CoordinateAxes,
@@ -1313,6 +1323,7 @@ record_codec!(SkinDeformer {
     name: String,
     source_id: Option<i64>,
     skinning_method: SkinningMethod,
+    incomplete: bool,
     clusters: Vec<usize>,
     vertices: Vec<SkinVertex>,
     weights: Vec<SkinWeight>,
@@ -1608,5 +1619,58 @@ impl Codec for Map<Vec<u8>, EvaluatedProperty> {
             map.try_insert(owned, value, a).map_err(alloc_error)?;
         }
         Ok(map)
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn pre_extrapolation_sidecars_miss_with_the_same_crate_version() {
+        let options = LoadOptions::default();
+        let limits = Limits::default();
+        let scene = crate::load(
+            include_bytes!("../tests/fixtures/allocation-rich.fbx"),
+            &options,
+        )
+        .unwrap();
+        let current = CacheKey::new(b"same-input", &options, &limits).unwrap();
+        let mut previous = current.clone();
+        let old_len = previous.bytes.len() - 4;
+        previous.bytes.truncate(old_len);
+        assert!(previous.as_bytes().ends_with(b"same-input"));
+        let mut sidecar = Vec::new();
+        scene.write_cache(&previous, &mut sidecar).unwrap();
+        assert_eq!(
+            read(&sidecar, &current, &limits).unwrap_err(),
+            ReadError::Miss(MissReason::Key)
+        );
+    }
+
+    #[test]
+    fn prior_importer_version_misses_even_with_identical_source_and_format() {
+        let options = LoadOptions::default();
+        let limits = Limits::default();
+        let scene = crate::load(
+            b"; FBX 7.4.0 project file\nFBXHeaderExtension: { FBXVersion: 7400 }\nObjects: { }\nConnections: { }\n",
+            &options,
+        )
+        .unwrap();
+        let current = CacheKey::new(b"version-test", &options, &limits).unwrap();
+        let mut previous = current.clone();
+        // Keep the layout, options, limits and source digest identical.
+        // Rebuild only the length-prefixed crate version after the format.
+        let version = env!("CARGO_PKG_VERSION").as_bytes();
+        assert_eq!(usize::from(previous.bytes[4]), version.len());
+        assert_eq!(&previous.bytes[5..5 + version.len()], version);
+        previous.bytes.splice(4..5 + version.len(), *b"\x050.1.4");
+        let mut sidecar = Vec::new();
+        scene.write_cache(&previous, &mut sidecar).unwrap();
+        assert_eq!(read(&sidecar, &previous, &limits).unwrap(), scene);
+        assert_eq!(
+            read(&sidecar, &current, &limits).unwrap_err(),
+            ReadError::Miss(MissReason::Key)
+        );
     }
 }

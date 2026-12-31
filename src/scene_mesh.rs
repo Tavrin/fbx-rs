@@ -254,7 +254,7 @@ fn integer(p: &Property<'_>) -> Option<i64> {
         _ => None,
     }
 }
-fn array<'a>(doc: &'a Document<'a>, node: usize) -> Option<NumericArray<'a>> {
+pub(crate) fn array<'a>(doc: &'a Document<'a>, node: usize) -> Option<NumericArray<'a>> {
     let n = doc.nodes.get(node)?;
     if let Some(p @ (Property::Array { .. } | Property::AsciiArray(_))) =
         doc.properties.get(n.properties.clone())?.first()
@@ -320,33 +320,54 @@ fn reference(s: &[u8]) -> Option<Reference> {
         _ => None,
     }
 }
+// Use the same rule for reservation and extraction. Legacy Model nodes
+// may carry empty geometry fields even when their type is CameraSwitcher.
+// Only infer a mesh from Vertices for a plain model (see legacy.rs).
+fn is_mesh(doc: &Document<'_>, node: usize) -> Result<bool, Error> {
+    let n = doc.nodes.get(node).ok_or(Error::InvalidDom)?;
+    let fields = doc
+        .properties
+        .get(n.properties.clone())
+        .ok_or(Error::InvalidDom)?;
+    let legacy = doc.version < 7000;
+    if n.name != b"Geometry" && !(legacy && n.name == b"Model") {
+        return Ok(false);
+    }
+    let subtype = fields
+        .get(if legacy { 1 } else { 2 })
+        .and_then(bytes)
+        .map(crate::scene::fbx_subtype);
+    if subtype == Some(b"Mesh") {
+        return Ok(true);
+    }
+    if !legacy || (n.name == b"Model" && !matches!(subtype, None | Some(b"") | Some(b"Model"))) {
+        return Ok(false);
+    }
+    Ok(doc
+        .nodes
+        .iter()
+        .skip(node + 1)
+        .take_while(|child| child.parent.is_some_and(|p| p >= node))
+        .any(|child| child.parent == Some(node) && child.name == b"Vertices"))
+}
+
 /// Extract arrays and layer declarations; validation and triangulation are separate.
 pub fn extract<'a>(
     doc: &'a Document<'a>,
     index: &SceneIndex<'a>,
     limits: &Limits,
 ) -> Result<Meshes<'a>, Error> {
+    extract_nodes(doc, index.objects.iter().map(|o| o.node), limits)
+}
+
+pub(crate) fn extract_nodes<'a>(
+    doc: &'a Document<'a>,
+    objects: impl Iterator<Item = usize> + Clone,
+    limits: &Limits,
+) -> Result<Meshes<'a>, Error> {
     let mut mesh_count = 0usize;
-    for obj in &index.objects {
-        let n = doc.nodes.get(obj.node).ok_or(Error::InvalidDom)?;
-        let p = doc
-            .properties
-            .get(n.properties.clone())
-            .ok_or(Error::InvalidDom)?;
-        if (n.name == b"Geometry" || (doc.version < 7000 && n.name == b"Model"))
-            && (p
-                .get(if doc.version < 7000 { 1 } else { 2 })
-                .and_then(bytes)
-                .map(crate::scene::fbx_subtype)
-                == Some(b"Mesh")
-                || (doc.version < 7000
-                    && doc
-                        .nodes
-                        .iter()
-                        .skip(obj.node + 1)
-                        .take_while(|c| c.parent.is_some_and(|p| p >= obj.node))
-                        .any(|c| c.parent == Some(obj.node) && c.name == b"Vertices")))
-        {
+    for node in objects.clone() {
+        if is_mesh(doc, node)? {
             mesh_count += 1;
         }
     }
@@ -377,29 +398,11 @@ pub fn extract<'a>(
     let mut used = 0;
     crate::scene::reserve(&mut meshes, mesh_count, &mut used, limits.max_allocation)?;
     crate::scene::reserve(&mut layers, layer_count, &mut used, limits.max_allocation)?;
-    for (object, obj) in index.objects.iter().enumerate() {
-        let n = &doc.nodes[obj.node];
-        let p = doc
-            .properties
-            .get(n.properties.clone())
-            .ok_or(Error::InvalidDom)?;
-        if (n.name == b"Geometry" || (doc.version < 7000 && n.name == b"Model"))
-            && (p
-                .get(if doc.version < 7000 { 1 } else { 2 })
-                .and_then(bytes)
-                .map(crate::scene::fbx_subtype)
-                == Some(b"Mesh")
-                || (doc.version < 7000
-                    && doc
-                        .nodes
-                        .iter()
-                        .skip(obj.node + 1)
-                        .take_while(|c| c.parent.is_some_and(|p| p >= obj.node))
-                        .any(|c| c.parent == Some(obj.node) && c.name == b"Vertices")))
-        {
+    for (object, node) in objects.enumerate() {
+        if is_mesh(doc, node)? {
             meshes.push(Mesh {
                 object,
-                node: obj.node,
+                node,
                 vertices: None,
                 polygon_indices: None,
                 edges: None,
@@ -451,6 +454,17 @@ pub fn extract<'a>(
                     // An unrecognised label is not an error: see `reference`.
                     l.reference =
                         reference(first_bytes(doc, i).ok_or(Error::InvalidMesh { node: i })?)
+                }
+                // FBX 6.x can spell an empty normal array as a bare Normals:
+                // leaf on an edge-only mesh. Keep the zero-length list here
+                // just as read_vertex_element does during scene conversion.
+                b"Normals"
+                    if l.kind == LayerKind::Normal
+                        && (6000..7000).contains(&doc.version)
+                        && matches!(doc.properties.get(n.properties.clone()), Some([]))
+                        && doc.nodes.get(i + 1).and_then(|next| next.parent) != Some(i) =>
+                {
+                    l.direct = Some(NumericArray::Scalars(&[]))
                 }
                 b"Normals" | b"Tangents" | b"Binormals" | b"UV" | b"Colors" | b"Materials"
                 | b"Smoothing" => {
@@ -565,13 +579,13 @@ impl Layer<'_> {
     }
 }
 
-fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(crate) fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(crate) fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -649,27 +663,33 @@ impl Mesh<'_> {
             position(begin + 2).ok_or_else(invalid)?,
             position(begin + 3).ok_or_else(invalid)?,
         ];
-        let a = sub(v2, v0);
-        let b = sub(v3, v1);
-        let na1 = normalized(cross(a, sub(v1, v0)));
-        let na3 = normalized(cross(a, sub(v0, v3)));
-        let nb0 = normalized(cross(b, sub(v1, v0)));
-        let nb2 = normalized(cross(b, sub(v2, v1)));
-        let (aa, bb, na, nb) = (dot(a, a), dot(b, b), dot(na1, na3), dot(nb0, nb2));
-        let split_a = if na < 0.0 || nb < 0.0 {
-            na >= nb
-        } else {
-            aa <= bb
-        };
-        let indices = if split_a {
-            [0, 1, 2, 2, 3, 0]
-        } else {
-            [1, 2, 3, 3, 0, 1]
-        };
+        let indices = quad_indices([v0, v1, v2, v3]);
         for (dst, index) in output.iter_mut().zip(indices) {
             *dst = begin + index;
         }
         Ok(2)
+    }
+}
+
+// Shared with source-space surface tessellation. Keep the same choice for
+// non-convex faces and equal-length diagonals as triangulate_face_into.
+pub(crate) fn quad_indices([v0, v1, v2, v3]: [[f64; 3]; 4]) -> [usize; 6] {
+    let a = sub(v2, v0);
+    let b = sub(v3, v1);
+    let na1 = normalized(cross(a, sub(v1, v0)));
+    let na3 = normalized(cross(a, sub(v0, v3)));
+    let nb0 = normalized(cross(b, sub(v1, v0)));
+    let nb2 = normalized(cross(b, sub(v2, v1)));
+    let (aa, bb, na, nb) = (dot(a, a), dot(b, b), dot(na1, na3), dot(nb0, nb2));
+    let split_a = if na < 0.0 || nb < 0.0 {
+        na >= nb
+    } else {
+        aa <= bb
+    };
+    if split_a {
+        [0, 1, 2, 2, 3, 0]
+    } else {
+        [1, 2, 3, 3, 0, 1]
     }
 }
 

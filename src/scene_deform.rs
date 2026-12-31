@@ -677,10 +677,12 @@ pub(crate) fn project(s: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(),
                     },
                     _ => SkinningMethod::Linear,
                 };
-                let clusters: Vec<usize> =
-                    a.collect(r.dst(i, T::SkinCluster)?.into_iter().filter(|&k| {
-                        cluster_index[k].is_some_and(|j| d.clusters[j].1.bone_node.is_some())
-                    }))?;
+                let mut clusters = r.dst(i, T::SkinCluster)?;
+                let linked = clusters.len();
+                clusters.retain(|&k| {
+                    cluster_index[k].is_some_and(|j| d.clusters[j].1.bone_node.is_some())
+                });
+                let incomplete = clusters.len() != linked;
                 let mut count = 0;
                 for mesh in r.mesh_targets(i)? {
                     count = count.max(r.num_vertices(mesh)?);
@@ -760,6 +762,7 @@ pub(crate) fn project(s: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(),
                             name: r.name(i)?,
                             source_id: r.source_id(i),
                             skinning_method: method,
+                            incomplete,
                             clusters,
                             vertices,
                             weights,
@@ -906,11 +909,27 @@ pub(crate) fn project(s: &mut CanonScene<'_>, limits: &DumpLimits) -> Result<(),
     Ok(())
 }
 fn effective_weights(keys: &mut [BlendKeyframe], weight: f64) {
-    let last = keys.iter().rposition(|k| k.target_weight < 0.0);
+    for (i, factor) in blend_factors(keys, weight).into_iter().flatten() {
+        keys[i].effective_weight = factor;
+    }
+}
+
+// One common interpolation rule for authored and animated blend weights.
+pub(crate) fn blend_factors(keys: &[BlendKeyframe], weight: f64) -> [Option<(usize, f64)>; 2] {
+    if keys.is_empty() || weight == 0.0 {
+        return [None, None];
+    }
+    let split = keys.partition_point(|k| k.target_weight < 0.0);
     let mut prev = None;
     let mut next = None;
-    if weight > 0.0 {
-        for (i, k) in keys.iter().enumerate().skip(last.map_or(0, |i| i + 1)) {
+    // The base shape is the implicit key at zero. If all targets are
+    // on the other side, extrapolate its segment to the nearest target.
+    if weight < 0.0 && split == 0 {
+        next = Some(0);
+    } else if weight > 0.0 && split == keys.len() {
+        next = Some(split - 1);
+    } else if weight > 0.0 {
+        for (i, k) in keys.iter().enumerate().skip(split) {
             prev = next;
             next = Some(i);
             if k.target_weight > weight {
@@ -918,7 +937,7 @@ fn effective_weights(keys: &mut [BlendKeyframe], weight: f64) {
             }
         }
     } else {
-        for i in (0..last.map_or(0, |i| i + 1)).rev() {
+        for i in (0..split).rev() {
             prev = next;
             next = Some(i);
             if keys[i].target_weight < weight {
@@ -930,12 +949,9 @@ fn effective_weights(keys: &mut [BlendKeyframe], weight: f64) {
     let b = next.map_or(0.0, |i| keys[i].target_weight);
     if b - a != 0.0 {
         let t = (weight - a) / (b - a);
-        if let Some(i) = prev {
-            keys[i].effective_weight = 1.0 - t;
-        }
-        if let Some(i) = next {
-            keys[i].effective_weight = t;
-        }
+        [prev.map(|i| (i, 1.0 - t)), next.map(|i| (i, t))]
+    } else {
+        [None, None]
     }
 }
 fn emit(s: &mut CanonScene<'_>, d: &Deformers) {

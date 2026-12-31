@@ -184,7 +184,8 @@ fn any_key_difference_is_a_miss() {
     assert_eq!(miss(&other), Some(ReadError::Miss(MissReason::Key)));
 
     let mut version = bytes.clone();
-    version[8] = 2;
+    assert_eq!(fbx_rs::cache::FORMAT_VERSION, 2);
+    version[8..12].copy_from_slice(&1u32.to_le_bytes());
     assert_eq!(
         cache::read(&version, &key, &limits).err(),
         Some(ReadError::Miss(MissReason::FormatVersion))

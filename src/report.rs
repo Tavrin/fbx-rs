@@ -46,7 +46,7 @@ pub(crate) struct LoadBakes {
     /// (owner node, generated helper node), as indices into [`Scene::nodes`].
     pub(crate) scale_helpers: Vec<(usize, usize)>,
     /// Nodes whose geometric transform was baked into their mesh.
-    pub(crate) geometry_transforms: Vec<usize>,
+    pub(crate) geometry_transforms: Vec<(usize, crate::Matrix)>,
 }
 
 /// A generated scale helper node.
@@ -177,7 +177,7 @@ pub(crate) fn build(scene: &Scene) -> Result<ImportReport, Error> {
         bakes.geometry_transforms.len(),
     )
     .map_err(Error::MeshData)?;
-    baked_geometry_transforms.extend_from_slice(&bakes.geometry_transforms);
+    baked_geometry_transforms.extend(bakes.geometry_transforms.iter().map(|&(i, _)| i));
     Ok(ImportReport {
         space: bakes.space,
         scale_helpers,

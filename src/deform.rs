@@ -1,5 +1,8 @@
 //! Owned skin, skeleton and blend-shape data.
+mod dual;
+mod positions;
 use crate::{Matrix, Transform};
+pub use positions::DeformError;
 
 /// Skinning method stored in the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +54,9 @@ pub struct SkinVertex {
     pub weight_begin: usize,
     /// Number of influences.
     pub num_weights: usize,
-    /// Dual-quaternion blend factor.
+    /// Dual-quaternion blend factor. Zero selects linear skinning and one
+    /// selects dual quaternions. Missing sparse entries default to zero
+    /// for blended skins and one for dual-quaternion skins.
     pub dq_weight: f64,
 }
 
@@ -65,6 +70,8 @@ pub struct SkinDeformer {
     pub source_id: Option<i64>,
     /// Skinning algorithm.
     pub skinning_method: SkinningMethod,
+    /// Some source clusters have no bone and could not enter the influence table.
+    pub(crate) incomplete: bool,
     /// Indices into Scene::skin_clusters, in connection order.
     pub clusters: Vec<usize>,
     /// Influence ranges indexed by control point; includes unweighted points.
@@ -125,7 +132,7 @@ pub struct BlendKeyframe {
     pub shape: usize,
     /// Full target weight (percentage divided by 100).
     pub target_weight: f64,
-    /// Contribution at the stored channel weight.
+    /// Contribution at the stored channel weight. Extrapolation can make this negative.
     pub effective_weight: f64,
 }
 
